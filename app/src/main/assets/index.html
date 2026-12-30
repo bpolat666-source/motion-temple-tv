@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+  <title>Motion Temple TV</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <div id="hud">
+    <div class="score-box">
+      <div class="score-val" id="scoreTxt">0</div>
+      <div class="sub-val">
+        EN İYİ: <span id="bestTxt">0</span> &nbsp;|&nbsp; ALTIN: <span id="coinTxt">0</span> &nbsp;|&nbsp; HIZ: <span id="speedTxt">1.0x</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- WebView Fallback Camera Box (Hidden automatically while Native Android Camera2 is active) -->
+  <div id="camBox" class="hidden">
+    <div id="camWrap">
+      <video id="camVideo" autoplay playsinline muted></video>
+      <canvas id="camOverlay" width="272" height="170"></canvas>
+      <div id="actionBadge"></div>
+    </div>
+    <div id="camStatus" class="warn">WEB KAMERA BAŞLATILIYOR...</div>
+  </div>
+
+  <div id="centerMsg">
+    <div class="menu-card">
+      <h1 id="msgTitle">MOTION TEMPLE TV</h1>
+      <p id="msgDesc">
+        SAĞA / SOLA adım atarak şerit değiştir.<br>
+        ZIPLAMAK için kollarını yukarı kaldır, EĞİLMEK için çömel.
+      </p>
+      <div class="cfg-bar" id="cfgInfo">HASSASİYET (Sol/Sağ): ORTA &nbsp;|&nbsp; AYNA (Yukarı/Aşağı): AÇIK</div>
+      <div class="pill" id="msgBtn">BAŞLAMAK İÇİN OK TUŞUNA BAS VEYA EL SALLA</div>
+    </div>
+  </div>
+
+  <script src="js/audio.js"></script>
+  <script src="js/world.js"></script>
+  <script src="js/renderer.js"></script>
+  <script src="js/camera.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>

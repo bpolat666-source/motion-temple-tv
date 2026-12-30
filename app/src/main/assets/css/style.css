@@ -1,0 +1,185 @@
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #070b14;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: #ffffff;
+  user-select: none;
+}
+
+#game {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+}
+
+#hud {
+  position: fixed;
+  top: 18px;
+  left: 24px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.score-box {
+  background: rgba(8, 14, 28, 0.80);
+  border: 2px solid #38bdf8;
+  border-radius: 14px;
+  padding: 10px 20px;
+  display: inline-block;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.score-val {
+  font-size: 38px;
+  font-weight: 900;
+  color: #facc15;
+  letter-spacing: 1px;
+  line-height: 1.05;
+}
+
+.sub-val {
+  font-size: 15px;
+  font-weight: 600;
+  color: #cbd5e1;
+  margin-top: 4px;
+}
+
+#camBox {
+  position: fixed;
+  top: 18px;
+  right: 24px;
+  width: 272px;
+  background: rgba(8, 14, 28, 0.88);
+  border: 2px solid #22c55e;
+  border-radius: 12px;
+  overflow: hidden;
+  z-index: 10;
+}
+
+#camBox.hidden {
+  display: none;
+}
+
+#camWrap {
+  position: relative;
+  width: 272px;
+  height: 170px;
+  background: #0f172a;
+}
+
+#camVideo {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+
+#camOverlay {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  top: 0;
+  left: 0;
+}
+
+#actionBadge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 800;
+  background: rgba(2, 132, 199, 0.92);
+  color: #ffffff;
+  display: none;
+}
+
+#camStatus {
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+  background: #14532d;
+  color: #dcfce7;
+}
+
+#camStatus.err {
+  background: #7f1d1d;
+  color: #fee2e2;
+}
+
+#camStatus.warn {
+  background: #78350f;
+  color: #fef3c7;
+}
+
+#centerMsg {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(5, 10, 20, 0.62);
+  z-index: 20;
+  padding: 24px;
+}
+
+#centerMsg.hidden {
+  display: none;
+}
+
+.menu-card {
+  background: rgba(11, 19, 36, 0.92);
+  border: 2px solid #38bdf8;
+  border-radius: 20px;
+  padding: 28px 38px;
+  text-align: center;
+  max-width: 740px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+}
+
+.menu-card h1 {
+  font-size: 44px;
+  font-weight: 900;
+  color: #facc15;
+  margin-bottom: 12px;
+  text-shadow: 0 4px 16px rgba(0, 0, 0, 0.8);
+}
+
+.menu-card p {
+  font-size: 19px;
+  color: #e2e8f0;
+  line-height: 1.5;
+}
+
+.cfg-bar {
+  margin-top: 16px;
+  background: rgba(15, 23, 42, 0.95);
+  border: 1px solid #475569;
+  border-radius: 10px;
+  padding: 10px 18px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #93c5fd;
+}
+
+.pill {
+  display: inline-block;
+  margin-top: 18px;
+  padding: 12px 28px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #0284c7, #0369a1);
+  font-size: 19px;
+  font-weight: 800;
+  border: 2px solid #7dd3fc;
+}

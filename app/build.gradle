@@ -1,0 +1,41 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.motiontemple.tv'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.motiontemple.tv"
+        minSdk 24
+        targetSdk 34
+        versionCode 10
+        versionName "3.0-native-cam"
+    }
+
+    signingConfigs {
+        devDebug {
+            storeFile file('dev-debug.keystore')
+            storePassword 'motiontemple'
+            keyAlias 'motiontemple'
+            keyPassword 'motiontemple'
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.devDebug
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.11.0'
+}
