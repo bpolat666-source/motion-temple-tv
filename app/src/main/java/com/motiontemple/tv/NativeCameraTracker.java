@@ -17,6 +17,7 @@ import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
+import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
 import android.view.TextureView;
@@ -36,9 +37,9 @@ public class NativeCameraTracker {
 
     private static final float[] SENS_MULT = {2.5f, 1.9f, 1.45f, 1.15f};
     private static final int[] SENS_FLOOR = {19, 13, 9, 6};
-    private static final int[] SENS_CLUSTER = {15, 10, 7, 5};
-    private static final int[] SENS_JUMP = {13, 9, 7, 5};
-    private static final int[] SENS_SLIDE = {15, 11, 8, 6};
+    private static final int[] SENS_CLUSTER = {14, 9, 7, 5};
+    private static final int[] SENS_JUMP = {12, 8, 6, 5};
+    private static final int[] SENS_SLIDE = {14, 10, 8, 6};
     private static final String[] SENS_NAMES = {"DÜŞÜK", "ORTA", "YÜKSEK", "ULTRA"};
 
     private final Context context;
@@ -52,6 +53,7 @@ public class NativeCameraTracker {
     private CameraCaptureSession captureSession;
     private ImageReader imageReader;
     private Surface previewSurface;
+    private Range<Integer> bestFpsRange;
 
     private volatile boolean running = false;
     private volatile boolean receivedAnyFrame = false;
@@ -68,8 +70,15 @@ public class NativeCameraTracker {
 
     private float smoothX = 0.5f;
     private float baseY = 0.52f;
+    private float prevNx = 0.5f;
+    private float prevNy = 0.5f;
+    private boolean hasTrackPrev = false;
+
     private long lastJumpMs = 0L;
     private long lastSlideMs = 0L;
+    private int lastEmittedLane = -1;
+    private long lastEmitMs = 0L;
+    private int overlayTick = 0;
 
     private int frameCounter = 0;
     private int currentFps = 0;
@@ -92,6 +101,7 @@ public class NativeCameraTracker {
 
     public void setExternalLane(int lane) {
         this.trackedLane = Math.max(0, Math.min(2, lane));
+        this.lastEmittedLane = this.trackedLane;
         overlayView.setLane(this.trackedLane);
     }
 
@@ -100,6 +110,8 @@ public class NativeCameraTracker {
         running = true;
         receivedAnyFrame = false;
         hasPrev = false;
+        hasTrackPrev = false;
+        lastEmittedLane = -1;
         frameCounter = 0;
         fpsWindowStart = SystemClock.uptimeMillis();
 
@@ -131,7 +143,6 @@ public class NativeCameraTracker {
             });
         }
 
-        // Watchdog: if native camera produces no frames within 4.5s, fall back to WebView camera
         bgHandler.postDelayed(() -> {
             if (running && !receivedAnyFrame) {
                 triggerFallback("Native kamera kare zaman aşımı");
@@ -205,6 +216,7 @@ public class NativeCameraTracker {
                     return;
                 }
 
+                bestFpsRange = chooseBestFpsRange(chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES));
                 Size yuvSize = chooseBestSize(map.getOutputSizes(ImageFormat.YUV_420_888));
                 Size prevSize = chooseBestSize(map.getOutputSizes(SurfaceTexture.class));
 
@@ -263,8 +275,12 @@ public class NativeCameraTracker {
             final CaptureRequest.Builder reqBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             reqBuilder.addTarget(previewSurface);
             reqBuilder.addTarget(imageReader.getSurface());
-            reqBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
             reqBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+            if (bestFpsRange != null) {
+                try {
+                    reqBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestFpsRange);
+                } catch (Throwable ignored) {}
+            }
 
             cameraDevice.createCaptureSession(
                     Arrays.asList(previewSurface, imageReader.getSurface()),
@@ -305,6 +321,23 @@ public class NativeCameraTracker {
         return front != null ? front : ids[0];
     }
 
+    private Range<Integer> chooseBestFpsRange(Range<Integer>[] ranges) {
+        if (ranges == null || ranges.length == 0) return null;
+        Range<Integer> best = null;
+        int bestScore = -1;
+        for (Range<Integer> r : ranges) {
+            int hi = r.getUpper();
+            int lo = r.getLower();
+            if (hi > 60) continue;
+            int score = hi * 100 + lo;
+            if (score > bestScore) {
+                bestScore = score;
+                best = r;
+            }
+        }
+        return best;
+    }
+
     private Size chooseBestSize(Size[] sizes) {
         if (sizes == null || sizes.length == 0) return new Size(320, 240);
         Size best = sizes[0];
@@ -335,7 +368,7 @@ public class NativeCameraTracker {
             fpsWindowStart = now;
             String warn = currentFps < 12 ? " (IŞIĞI AÇ!)" : "";
             listener.onStatusChanged(
-                    currentFps + " FPS | NATIVE | " + SENS_NAMES[sensIdx] + warn,
+                    currentFps + " FPS | TURBO | " + SENS_NAMES[sensIdx] + warn,
                     currentFps < 12 ? 1 : 0
             );
         }
@@ -380,7 +413,7 @@ public class NativeCameraTracker {
 
         int sIdx = this.sensIdx;
         float meanDiff = totalDiff / (float) (W * H);
-        int thresh = Math.max(SENS_FLOOR[sIdx], Math.round(meanDiff * SENS_MULT[sIdx] + 5f));
+        int thresh = Math.max(SENS_FLOOR[sIdx], Math.round(meanDiff * SENS_MULT[sIdx] + 4f));
 
         Arrays.fill(colWeight, 0);
         int totalActive = 0;
@@ -396,10 +429,10 @@ public class NativeCameraTracker {
             }
         }
 
-        // Sliding 9-column window to lock onto body cluster and reject background noise
+        // Dar 7 sütunluk gövde penceresi (arka kenar çekmesini azaltır)
         int bestCol = W / 2;
         int bestWin = 0;
-        final int halfWin = 4;
+        final int halfWin = 3;
         for (int c = halfWin; c < W - halfWin; c++) {
             int sum = 0;
             for (int k = c - halfWin; k <= c + halfWin; k++) sum += colWeight[k];
@@ -415,8 +448,8 @@ public class NativeCameraTracker {
         float ny = 0.5f;
 
         if (bestWin >= SENS_CLUSTER[sIdx]) {
-            int xMin = Math.max(0, bestCol - 6);
-            int xMax = Math.min(W - 1, bestCol + 6);
+            int xMin = Math.max(0, bestCol - 5);
+            int xMax = Math.min(W - 1, bestCol + 5);
             int sumX = 0, sumY = 0, bandCount = 0;
             int topCount = 0, botCount = 0;
 
@@ -427,8 +460,8 @@ public class NativeCameraTracker {
                         sumX += x;
                         sumY += y;
                         bandCount++;
-                        if (y < 10) topCount++;
-                        if (y >= 26) botCount++;
+                        if (y < 11) topCount++;
+                        if (y >= 25) botCount++;
                     }
                 }
             }
@@ -437,36 +470,64 @@ public class NativeCameraTracker {
                 float nx = (sumX / (float) bandCount) / W;
                 ny = (sumY / (float) bandCount) / H;
 
-                smoothX = smoothX * 0.28f + nx * 0.72f;
+                float vx = hasTrackPrev ? (nx - prevNx) : 0f;
+                float vy = hasTrackPrev ? (ny - prevNy) : 0f;
+                prevNx = nx;
+                prevNy = ny;
+                hasTrackPrev = true;
+
+                if (vx > 0.25f) vx = 0.25f;
+                if (vx < -0.25f) vx = -0.25f;
+
+                // Öncü kenar tahmini: hareket yönüne %55 ileri projeksiyon
+                float predX = nx + vx * 0.55f;
+                if (predX < 0f) predX = 0f;
+                if (predX > 1f) predX = 1f;
+
+                smoothX = smoothX * 0.15f + predX * 0.85f;
                 trackActive = true;
 
+                // Daraltılmış hızlı şerit eşikleri (küçük adımda anında geçiş)
                 int lane = trackedLane;
-                if (smoothX < 0.31f) lane = 0;
-                else if (smoothX > 0.69f) lane = 2;
-                else if (lane == 0 && smoothX > 0.39f) lane = 1;
-                else if (lane == 2 && smoothX < 0.61f) lane = 1;
-                else if (lane == 1 && smoothX < 0.35f) lane = 0;
-                else if (lane == 1 && smoothX > 0.65f) lane = 2;
+                if (smoothX < 0.39f) lane = 0;
+                else if (smoothX > 0.61f) lane = 2;
+                else if (lane == 0 && smoothX > 0.44f) lane = 1;
+                else if (lane == 2 && smoothX < 0.56f) lane = 1;
+                else if (lane == 1 && smoothX < 0.41f) lane = 0;
+                else if (lane == 1 && smoothX > 0.59f) lane = 2;
                 trackedLane = lane;
 
-                boolean isJump = (topCount >= SENS_JUMP[sIdx]) || (ny < baseY - 0.14f);
-                boolean isSlide = ((botCount >= SENS_SLIDE[sIdx]) && topCount < 4) || (ny > baseY + 0.15f);
+                boolean isJump = (topCount >= SENS_JUMP[sIdx]) || (ny < baseY - 0.11f) || (vy < -0.075f);
+                boolean isSlide = ((botCount >= SENS_SLIDE[sIdx]) && topCount < 4) || (ny > baseY + 0.12f) || (vy > 0.085f && topCount < 4);
 
-                if (isJump && (now - lastJumpMs) > 420L) {
+                if (isJump && (now - lastJumpMs) > 300L) {
                     lastJumpMs = now;
                     jumpTriggered = true;
                     overlayView.showBadge("ZIPLA!", Color.argb(235, 14, 165, 233));
-                } else if (isSlide && (now - lastSlideMs) > 420L) {
+                } else if (isSlide && (now - lastSlideMs) > 300L) {
                     lastSlideMs = now;
                     slideTriggered = true;
                     overlayView.showBadge("EĞİL!", Color.argb(235, 217, 119, 6));
                 } else {
-                    baseY = baseY * 0.96f + ny * 0.04f;
+                    baseY = baseY * 0.95f + ny * 0.05f;
                 }
             }
+        } else {
+            hasTrackPrev = false;
         }
 
-        overlayView.updateFrame(activeMask, smoothX, ny, trackActive, trackedLane);
-        listener.onMotionUpdate(trackedLane, smoothX, ny, jumpTriggered, slideTriggered, totalActive, currentFps);
+        // Overlay'i 15 Hz çiz (UI thread yükünü yarıya indirir, takip 30 FPS kalır)
+        if (((overlayTick++) & 1) == 0 || jumpTriggered || slideTriggered || trackedLane != lastEmittedLane) {
+            overlayView.updateFrame(activeMask, smoothX, ny, trackActive, trackedLane);
+        }
+
+        // WebView'e yalnızca değişiklik anında veya menü el sallama nabzında veri gönder
+        boolean stateChanged = (trackedLane != lastEmittedLane) || jumpTriggered || slideTriggered;
+        boolean menuPulse = (totalActive > 110) && ((now - lastEmitMs) >= 120L);
+        if (stateChanged || menuPulse) {
+            lastEmittedLane = trackedLane;
+            lastEmitMs = now;
+            listener.onMotionUpdate(trackedLane, smoothX, ny, jumpTriggered, slideTriggered, totalActive, currentFps);
+        }
     }
 }
