@@ -1,0 +1,25 @@
+name: Unpack Project Structure
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract ZIP into Repo
+        run: |
+          unzip -qo motion-temple-tv.zip -x ".github/*"
+          rm -f motion-temple-tv.zip motion-temple-tv-godot.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Gerçek klasör yapısı kuruldu"
+          git push
