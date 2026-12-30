@@ -1,4 +1,4 @@
-name: Build Android TV APK (TCL 55C715)
+name: Build Motion Temple TV APK (Kamera + Mali-470)
 
 on:
   push:
@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  export-apk:
-    name: export-apk
+  build-android-tv-apk:
+    name: build-android-tv-apk
     runs-on: ubuntu-latest
 
     steps:
@@ -20,92 +20,800 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Unzip Project & Find project.godot
-        run: |
-          if [ -f "motion-temple-tv-godot.zip" ]; then
-            echo "motion-temple-tv-godot.zip açılıyor..."
-            unzip -qo "motion-temple-tv-godot.zip" -d project_src
-          fi
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
-          python3 - << 'EOF'
-          import re, os, glob
-
-          matches = glob.glob("**/project.godot", recursive=True)
-          if not matches:
-              raise FileNotFoundError("Zip açıldıktan sonra bile project.godot bulunamadı!")
-
-          path = matches[0]
-          project_dir = os.path.dirname(path) or "."
-          print(f"project.godot bulundu: {path}")
-
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write(f"PROJECT_DIR={project_dir}\n")
-
-          with open(path, "r", encoding="utf-8") as f:
-              content = f.read()
-
-          def set_key(text, section, key, value):
-              pattern = rf"(?m)^{re.escape(key)}=.*$"
-              if re.search(pattern, text):
-                  return re.sub(pattern, f"{key}={value}", text)
-              sec_header = f"[{section}]"
-              if sec_header in text:
-                  return text.replace(sec_header, f"{sec_header}\n{key}={value}", 1)
-              return text + f"\n\n[{section}]\n{key}={value}\n"
-
-          settings = [
-              ("display", "window/size/transparent", "false"),
-              ("display", "window/per_pixel_transparency/allowed", "false"),
-              ("rendering", "renderer/rendering_method", '"gl_compatibility"'),
-              ("rendering", "renderer/rendering_method.mobile", '"gl_compatibility"'),
-              ("rendering", "rendering_device/driver.android", '"opengl3"'),
-              ("rendering", "anti_aliasing/quality/msaa_2d", "0"),
-              ("rendering", "anti_aliasing/quality/msaa_3d", "0"),
-              ("rendering", "anti_aliasing/quality/screen_space_aa", "0"),
-              ("rendering", "viewport/hdr_2d", "false"),
-          ]
-
-          for section, key, value in settings:
-              content = set_key(content, section, key, value)
-
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(content)
-          print("Safe GLES3 ayarları başarıyla yazıldı.")
-          EOF
-
-      - name: Install Godot 4 & Export Templates
-        run: |
-          GODOT_VERSION="4.3-stable"
-          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
-          unzip -q "Godot_v${GODOT_VERSION}_linux.x86_64.zip"
-          mv "Godot_v${GODOT_VERSION}_linux.x86_64" /usr/local/bin/godot
-          chmod +x /usr/local/bin/godot
-
-          mkdir -p ~/.local/share/godot/export_templates/4.3.stable
-          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
-          unzip -q "Godot_v${GODOT_VERSION}_export_templates.tpz" -d /tmp/templates
-          mv /tmp/templates/templates/* ~/.local/share/godot/export_templates/4.3.stable/
-          rm -rf /tmp/templates "Godot_v${GODOT_VERSION}_export_templates.tpz" "Godot_v${GODOT_VERSION}_linux.x86_64.zip"
-
-      - name: Setup Android SDK & Debug Keystore
+      - name: Install Android SDK 34
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-          mkdir -p ~/.android
-          if [ ! -f ~/.android/debug.keystore ]; then
-            keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-      - name: Export Android TV APK
+      - name: Generate Android TV Camera Game Project
         run: |
-          mkdir -p build
-          godot --headless --path "$PROJECT_DIR" --export-debug "Android TV" "$GITHUB_WORKSPACE/build/MotionTempleTV-TCL55C715-APK.apk"
-          ls -lh build/
+          python3 - << 'PYEOF'
+          import os, struct, zlib, textwrap
+
+          base = "tv_app"
+          dirs = [
+              f"{base}/app/src/main/java/com/motiontemple/tv",
+              f"{base}/app/src/main/assets",
+              f"{base}/app/src/main/res/drawable",
+          ]
+          for d in dirs:
+              os.makedirs(d, exist_ok=True)
+
+          def write_file(path, content):
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(textwrap.dedent(content).lstrip("\n"))
+
+          def make_png(path, width, height, rgb):
+              raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+              def chunk(tag, data):
+                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+              png = b"\x89PNG\r\n\x1a\n"
+              png += chunk(b"IHDR", struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0))
+              png += chunk(b"IDAT", zlib.compress(raw, 9))
+              png += chunk(b"IEND", b"")
+              with open(path, "wb") as f:
+                  f.write(png)
+
+          make_png(f"{base}/app/src/main/res/drawable/app_icon.png", 192, 192, (20, 120, 190))
+          make_png(f"{base}/app/src/main/res/drawable/tv_banner.png", 320, 180, (16, 42, 76))
+
+          write_file(f"{base}/gradle.properties", r"""
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          android.enableJetifier=false
+          """)
+
+          write_file(f"{base}/settings.gradle", r"""
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MotionTempleTV"
+          include ':app'
+          """)
+
+          write_file(f"{base}/build.gradle", r"""
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          """)
+
+          write_file(f"{base}/app/build.gradle", r"""
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.motiontemple.tv'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.motiontemple.tv"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 2
+                  versionName "2.0-cam"
+              }
+
+              buildTypes {
+                  debug {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.webkit:webkit:1.11.0'
+          }
+          """)
+
+          write_file(f"{base}/app/src/main/AndroidManifest.xml", r"""
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+              <application
+                  android:label="Motion Temple TV"
+                  android:icon="@drawable/app_icon"
+                  android:banner="@drawable/tv_banner"
+                  android:hardwareAccelerated="true"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="landscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden|navigation">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """)
+
+          write_file(f"{base}/app/src/main/java/com/motiontemple/tv/MainActivity.java", r"""
+          package com.motiontemple.tv;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import androidx.webkit.WebViewAssetLoader;
+
+          public class MainActivity extends Activity {
+              private static final int REQ_CAMERA = 101;
+              private WebView webView;
+              private boolean loaded = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  hideSystemUI();
+
+                  webView = new WebView(this);
+                  setContentView(webView);
+
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setAllowFileAccess(true);
+                  webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+
+                  final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+                          .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                          .build();
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          return assetLoader.shouldInterceptRequest(request.getUrl());
+                      }
+                  });
+
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(() -> request.grant(request.getResources()));
+                      }
+                  });
+
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+                  } else {
+                      loadGame();
+                  }
+              }
+
+              private void loadGame() {
+                  if (!loaded) {
+                      loaded = true;
+                      webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == REQ_CAMERA) {
+                      loadGame();
+                  }
+              }
+
+              private void hideSystemUI() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                  | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                  | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                  );
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent event) {
+                  if (event.getAction() == KeyEvent.ACTION_DOWN && webView != null) {
+                      int code = event.getKeyCode();
+                      if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                          webView.evaluateJavascript("window.tvInput && window.tvInput('LEFT')", null);
+                          return true;
+                      } else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                          webView.evaluateJavascript("window.tvInput && window.tvInput('RIGHT')", null);
+                          return true;
+                      } else if (code == KeyEvent.KEYCODE_DPAD_UP) {
+                          webView.evaluateJavascript("window.tvInput && window.tvInput('UP')", null);
+                          return true;
+                      } else if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                          webView.evaluateJavascript("window.tvInput && window.tvInput('DOWN')", null);
+                          return true;
+                      } else if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                          webView.evaluateJavascript("window.tvInput && window.tvInput('OK')", null);
+                          return true;
+                      }
+                  }
+                  return super.dispatchKeyEvent(event);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  hideSystemUI();
+                  if (webView != null) webView.onResume();
+              }
+
+              @Override
+              protected void onPause() {
+                  if (webView != null) webView.onPause();
+                  super.onPause();
+              }
+          }
+          """)
+
+          write_file(f"{base}/app/src/main/assets/index.html", r"""
+          <!DOCTYPE html>
+          <html lang="tr">
+          <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+          <title>Motion Temple TV</title>
+          <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            html, body { width: 100%; height: 100%; overflow: hidden; background: #070b14; font-family: sans-serif; color: #fff; }
+            #game { display: block; width: 100vw; height: 100vh; }
+            #hud { position: fixed; top: 18px; left: 24px; z-index: 10; pointer-events: none; }
+            .scoreBox { background: rgba(8,14,28,0.72); border: 2px solid #38bdf8; border-radius: 12px; padding: 10px 18px; display: inline-block; }
+            .scoreVal { font-size: 36px; font-weight: 800; color: #facc15; letter-spacing: 1px; }
+            .subVal { font-size: 15px; color: #cbd5e1; margin-top: 2px; }
+            #camBox { position: fixed; top: 18px; right: 24px; width: 256px; background: rgba(8,14,28,0.85); border: 2px solid #22c55e; border-radius: 12px; overflow: hidden; z-index: 10; }
+            #camWrap { position: relative; width: 256px; height: 160px; background: #0f172a; }
+            #camVideo { position: absolute; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+            #camOverlay { position: absolute; width: 100%; height: 100%; top: 0; left: 0; }
+            #camStatus { padding: 6px 10px; font-size: 13px; font-weight: 700; text-align: center; background: #14532d; color: #dcfce7; }
+            #camStatus.err { background: #7f1d1d; color: #fee2e2; }
+            #camStatus.warn { background: #78350f; color: #fef3c7; }
+            #centerMsg { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(5,10,20,0.68); z-index: 20; text-align: center; padding: 24px; }
+            #centerMsg.hidden { display: none; }
+            #centerMsg h1 { font-size: 46px; color: #facc15; margin-bottom: 10px; text-shadow: 0 4px 16px #000; }
+            #centerMsg p { font-size: 20px; color: #e2e8f0; max-width: 680px; line-height: 1.45; }
+            .pill { margin-top: 18px; padding: 12px 26px; border-radius: 999px; background: #0284c7; font-size: 20px; font-weight: 700; border: 2px solid #7dd3fc; }
+          </style>
+          </head>
+          <body>
+          <canvas id="game"></canvas>
+
+          <div id="hud">
+            <div class="scoreBox">
+              <div class="scoreVal" id="scoreTxt">0</div>
+              <div class="subVal">EN İYİ: <span id="bestTxt">0</span> | ALTIN: <span id="coinTxt">0</span></div>
+            </div>
+          </div>
+
+          <div id="camBox">
+            <div id="camWrap">
+              <video id="camVideo" autoplay playsinline muted></video>
+              <canvas id="camOverlay" width="256" height="160"></canvas>
+            </div>
+            <div id="camStatus" class="warn">KAMERA BAŞLATILIYOR...</div>
+          </div>
+
+          <div id="centerMsg">
+            <h1 id="msgTitle">MOTION TEMPLE TV</h1>
+            <p id="msgDesc">Kameranın karşısında SAĞA / SOLA hareket et, ZIPLAMAK için kollarını yukarı kaldır, EĞİLMEK için çömel. (TV kumandası yön tuşları da aktiftir)</p>
+            <div class="pill" id="msgBtn">BAŞLAMAK İÇİN OK TUŞUNA BAS VEYA EL SALLA</div>
+          </div>
+
+          <script>
+          const canvas = document.getElementById('game');
+          const ctx = canvas.getContext('2d');
+          const scoreTxt = document.getElementById('scoreTxt');
+          const bestTxt = document.getElementById('bestTxt');
+          const coinTxt = document.getElementById('coinTxt');
+          const centerMsg = document.getElementById('centerMsg');
+          const msgTitle = document.getElementById('msgTitle');
+          const msgDesc = document.getElementById('msgDesc');
+          const msgBtn = document.getElementById('msgBtn');
+          const camVideo = document.getElementById('camVideo');
+          const camOverlay = document.getElementById('camOverlay');
+          const octx = camOverlay.getContext('2d');
+          const camStatus = document.getElementById('camStatus');
+
+          function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+          }
+          window.addEventListener('resize', resize);
+          resize();
+
+          // --- Ses Efektleri (Web Audio) ---
+          let audioCtx = null;
+          function beep(freq, dur, type='sine', vol=0.08) {
+            try {
+              if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+              const o = audioCtx.createOscillator();
+              const g = audioCtx.createGain();
+              o.type = type; o.frequency.value = freq;
+              g.gain.value = vol;
+              o.connect(g); g.connect(audioCtx.destination);
+              o.start();
+              g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+              o.stop(audioCtx.currentTime + dur);
+            } catch (e) {}
+          }
+
+          // --- Oyun Durumu ---
+          let state = 'MENU'; // MENU, PLAY, OVER
+          let score = 0, coins = 0;
+          let best = Number(localStorage.getItem('mt_best') || 0);
+          bestTxt.textContent = best;
+
+          let speed = 26;
+          let dist = 0;
+          let lane = 1; // 0=Sol, 1=Orta, 2=Sağ
+          let playerX = 0;
+          let playerY = 0;
+          let velY = 0;
+          let slideTimer = 0;
+          let obstacles = [];
+          let pickups = [];
+          let spawnTimer = 0;
+          let overLockUntil = 0;
+
+          function startGame() {
+            state = 'PLAY';
+            score = 0; coins = 0; speed = 26; dist = 0;
+            lane = 1; playerX = 0; playerY = 0; velY = 0; slideTimer = 0;
+            obstacles = []; pickups = []; spawnTimer = 0.6;
+            centerMsg.classList.add('hidden');
+            beep(520, 0.14, 'triangle', 0.1);
+          }
+
+          function endGame() {
+            state = 'OVER';
+            overLockUntil = performance.now() + 1400;
+            if (score > best) {
+              best = Math.floor(score);
+              localStorage.setItem('mt_best', String(best));
+              bestTxt.textContent = best;
+            }
+            msgTitle.textContent = 'OYUN BİTTİ';
+            msgDesc.textContent = 'Skor: ' + Math.floor(score) + ' | Toplanan Altın: ' + coins + ' | En İyi: ' + best;
+            msgBtn.textContent = 'TEKRAR BAŞLAMAK İÇİN OK TUŞUNA BAS VEYA HAREKET ET';
+            centerMsg.classList.remove('hidden');
+            beep(140, 0.35, 'sawtooth', 0.12);
+          }
+
+          function doJump() {
+            if (state !== 'PLAY') return;
+            if (playerY <= 0.01) {
+              velY = 14.5;
+              slideTimer = 0;
+              beep(420, 0.12, 'sine', 0.08);
+            }
+          }
+
+          function doSlide() {
+            if (state !== 'PLAY') return;
+            slideTimer = 0.65;
+            if (playerY > 0) velY = -18;
+            beep(240, 0.10, 'triangle', 0.07);
+          }
+
+          window.tvInput = function(dir) {
+            if (state === 'MENU') { startGame(); return; }
+            if (state === 'OVER') { if (performance.now() > overLockUntil) startGame(); return; }
+            if (dir === 'LEFT') lane = Math.max(0, lane - 1);
+            if (dir === 'RIGHT') lane = Math.min(2, lane + 1);
+            if (dir === 'UP') doJump();
+            if (dir === 'DOWN') doSlide();
+          };
+
+          window.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowLeft') window.tvInput('LEFT');
+            if (e.key === 'ArrowRight') window.tvInput('RIGHT');
+            if (e.key === 'ArrowUp' || e.key === ' ') window.tvInput('UP');
+            if (e.key === 'ArrowDown') window.tvInput('DOWN');
+            if (e.key === 'Enter') window.tvInput('OK');
+          });
+
+          // --- Kamera ve Hareket Takibi ---
+          const workCanvas = document.createElement('canvas');
+          workCanvas.width = 64;
+          workCanvas.height = 48;
+          const wctx = workCanvas.getContext('2d', { willReadFrequently: true });
+          let prevGray = null;
+          let camReady = false;
+          let smoothX = 0.5;
+          let lastJumpTime = 0;
+          let lastSlideTime = 0;
+          let motionEnergy = 0;
+          let motionDot = { x: 0.5, y: 0.5, active: false };
+
+          async function initCamera() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+              camStatus.textContent = 'KAMERA API DESTEKLENMİYOR';
+              camStatus.className = 'err';
+              return;
+            }
+            const tries = [
+              { video: { width: { ideal: 320 }, height: { ideal: 240 } }, audio: false },
+              { video: true, audio: false }
+            ];
+            let lastErr = '';
+            for (const c of tries) {
+              try {
+                const stream = await navigator.mediaDevices.getUserMedia(c);
+                camVideo.srcObject = stream;
+                await camVideo.play();
+                camReady = true;
+                camStatus.textContent = 'KAMERA AKTİF (TAKİP AÇIK)';
+                camStatus.className = '';
+                return;
+              } catch (err) {
+                lastErr = err && err.name ? err.name : String(err);
+              }
+            }
+            camStatus.textContent = 'KAMERA BULUNAMADI (' + lastErr + ')';
+            camStatus.className = 'err';
+          }
+          initCamera();
+
+          function processCamera(now) {
+            octx.clearRect(0, 0, 256, 160);
+            // Şerit çizgileri
+            octx.strokeStyle = 'rgba(56,189,248,0.55)';
+            octx.lineWidth = 1.5;
+            octx.beginPath();
+            octx.moveTo(85, 0); octx.lineTo(85, 160);
+            octx.moveTo(171, 0); octx.lineTo(171, 160);
+            octx.stroke();
+
+            if (!camReady || camVideo.readyState < 2) return;
+
+            wctx.save();
+            wctx.scale(-1, 1);
+            wctx.drawImage(camVideo, -64, 0, 64, 48);
+            wctx.restore();
+
+            const data = wctx.getImageData(0, 0, 64, 48).data;
+            const gray = new Uint8Array(64 * 48);
+            let sumX = 0, sumY = 0, count = 0;
+            let topCount = 0, botCount = 0;
+
+            for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+              const g = (data[p] * 3 + data[p+1] * 6 + data[p+2]) / 10;
+              gray[i] = g;
+              if (prevGray) {
+                const diff = Math.abs(g - prevGray[i]);
+                if (diff > 24) {
+                  const x = i % 64;
+                  const y = (i - x) / 64;
+                  sumX += x;
+                  sumY += y;
+                  count++;
+                  if (y < 14) topCount++;
+                  if (y > 35) botCount++;
+                }
+              }
+            }
+            prevGray = gray;
+            motionEnergy = count;
+
+            if (count > 38) {
+              const nx = (sumX / count) / 64;
+              const ny = (sumY / count) / 48;
+              smoothX = smoothX * 0.65 + nx * 0.35;
+              motionDot = { x: smoothX, y: ny, active: true };
+
+              if (state === 'MENU' && count > 180) {
+                startGame();
+              } else if (state === 'OVER' && now > overLockUntil && count > 220) {
+                startGame();
+              } else if (state === 'PLAY') {
+                if (smoothX < 0.34) lane = 0;
+                else if (smoothX > 0.66) lane = 2;
+                else lane = 1;
+
+                if (topCount > 55 && now - lastJumpTime > 700) {
+                  lastJumpTime = now;
+                  doJump();
+                } else if (botCount > 65 && now - lastSlideTime > 700) {
+                  lastSlideTime = now;
+                  doSlide();
+                }
+              }
+            } else {
+              motionDot.active = false;
+            }
+
+            // Hedef işareti çiz
+            if (motionDot.active) {
+              octx.fillStyle = '#22c55e';
+              octx.beginPath();
+              octx.arc(motionDot.x * 256, motionDot.y * 160, 8, 0, Math.PI * 2);
+              octx.fill();
+              octx.strokeStyle = '#ffffff';
+              octx.lineWidth = 2;
+              octx.stroke();
+            }
+          }
+
+          // --- 3D Perspektif Projeksiyon ---
+          function project(wx, wy, wz) {
+            const fov = canvas.height * 0.92;
+            const z = Math.max(0.5, wz);
+            const scale = fov / z;
+            const sx = canvas.width * 0.5 + wx * scale;
+            const sy = canvas.height * 0.44 - (wy - 2.6) * scale;
+            return { x: sx, y: sy, s: scale };
+          }
+
+          function spawnWave() {
+            const obsLane = Math.floor(Math.random() * 3);
+            const types = ['PILLAR', 'LOW', 'HIGH'];
+            const type = types[Math.floor(Math.random() * types.length)];
+            obstacles.push({ lane: obsLane, z: 75, type });
+
+            const coinLane = (obsLane + 1 + Math.floor(Math.random() * 2)) % 3;
+            for (let k = 0; k < 4; k++) {
+              pickups.push({ lane: coinLane, z: 68 + k * 4.2, taken: false });
+            }
+          }
+
+          // --- Ana Döngü ---
+          let lastTime = performance.now();
+          let camTick = 0;
+
+          function loop(now) {
+            const dt = Math.min(0.05, (now - lastTime) / 1000);
+            lastTime = now;
+
+            camTick += dt;
+            if (camTick >= 0.06) { // ~16 FPS kamera analizi (Mali-470 için hafif ve akıcı)
+              camTick = 0;
+              processCamera(now);
+            }
+
+            if (state === 'PLAY') {
+              speed = Math.min(52, speed + dt * 0.55);
+              dist += speed * dt;
+              score += speed * dt * 0.6;
+              scoreTxt.textContent = Math.floor(score);
+              coinTxt.textContent = coins;
+
+              const targetX = (lane - 1) * 2.4;
+              playerX += (targetX - playerX) * Math.min(1, dt * 13);
+
+              if (playerY > 0 || velY > 0) {
+                playerY += velY * dt;
+                velY -= 38 * dt;
+                if (playerY < 0) { playerY = 0; velY = 0; }
+              }
+              if (slideTimer > 0) slideTimer = Math.max(0, slideTimer - dt);
+
+              spawnTimer -= dt;
+              if (spawnTimer <= 0) {
+                spawnWave();
+                spawnTimer = Math.max(0.62, 1.35 - (speed - 26) * 0.02);
+              }
+
+              for (let i = obstacles.length - 1; i >= 0; i--) {
+                const o = obstacles[i];
+                o.z -= speed * dt;
+                if (o.z < 4.6 && o.z > 2.4) {
+                  const ox = (o.lane - 1) * 2.4;
+                  if (Math.abs(playerX - ox) < 1.05) {
+                    const hitLow = (o.type === 'LOW' && playerY < 1.15);
+                    const hitHigh = (o.type === 'HIGH' && slideTimer <= 0);
+                    const hitPillar = (o.type === 'PILLAR');
+                    if (hitLow || hitHigh || hitPillar) {
+                      endGame();
+                      break;
+                    }
+                  }
+                }
+                if (o.z < 0.5) obstacles.splice(i, 1);
+              }
+
+              for (let i = pickups.length - 1; i >= 0; i--) {
+                const c = pickups[i];
+                c.z -= speed * dt;
+                if (!c.taken && c.z < 4.8 && c.z > 2.2) {
+                  const cx = (c.lane - 1) * 2.4;
+                  if (Math.abs(playerX - cx) < 1.25) {
+                    c.taken = true;
+                    coins++;
+                    score += 25;
+                    beep(880, 0.09, 'sine', 0.08);
+                  }
+                }
+                if (c.z < 0.5 || c.taken) pickups.splice(i, 1);
+              }
+            }
+
+            drawScene();
+            requestAnimationFrame(loop);
+          }
+
+          function drawScene() {
+            const w = canvas.width, h = canvas.height;
+            // Gökyüzü / Tapınak atmosferi
+            const sky = ctx.createLinearGradient(0, 0, 0, h * 0.55);
+            sky.addColorStop(0, '#091024');
+            sky.addColorStop(0.6, '#1e293b');
+            sky.addColorStop(1, '#7c2d12');
+            ctx.fillStyle = sky;
+            ctx.fillRect(0, 0, w, h);
+
+            // Zemin arka planı
+            ctx.fillStyle = '#1c1917';
+            ctx.fillRect(0, h * 0.44, w, h * 0.56);
+
+            // 3D Yol şeritleri
+            const farL = project(-3.9, 0, 80), farR = project(3.9, 0, 80);
+            const nearL = project(-3.9, 0, 2), nearR = project(3.9, 0, 2);
+            ctx.fillStyle = '#292524';
+            ctx.beginPath();
+            ctx.moveTo(farL.x, farL.y); ctx.lineTo(farR.x, farR.y);
+            ctx.lineTo(nearR.x, nearR.y); ctx.lineTo(nearL.x, nearL.y);
+            ctx.closePath(); ctx.fill();
+
+            // Yatay taş çizgileri ve yan sütunlar
+            const offset = dist % 6;
+            for (let z = 78 - offset; z >= 2; z -= 6) {
+              const pL = project(-3.9, 0, z), pR = project(3.9, 0, z);
+              ctx.strokeStyle = 'rgba(251,191,36,0.22)';
+              ctx.lineWidth = Math.max(1, pL.s * 0.04);
+              ctx.beginPath(); ctx.moveTo(pL.x, pL.y); ctx.lineTo(pR.x, pR.y); ctx.stroke();
+
+              // Sol & Sağ tapınak sütunları
+              for (const side of [-4.6, 4.6]) {
+                const baseP = project(side, 0, z);
+                const topP = project(side, 5.2, z);
+                const pw = baseP.s * 0.65;
+                ctx.fillStyle = '#44403c';
+                ctx.fillRect(baseP.x - pw / 2, topP.y, pw, baseP.y - topP.y);
+                ctx.fillStyle = '#f97316';
+                ctx.beginPath();
+                ctx.arc(topP.x, topP.y + pw * 0.4, pw * 0.35, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            }
+
+            // Şerit ayırıcı çizgiler
+            for (const lx of [-1.2, 1.2]) {
+              const f = project(lx, 0, 80), n = project(lx, 0, 2);
+              ctx.strokeStyle = 'rgba(56,189,248,0.45)';
+              ctx.lineWidth = 3;
+              ctx.beginPath(); ctx.moveTo(f.x, f.y); ctx.lineTo(n.x, n.y); ctx.stroke();
+            }
+
+            // Altınlar ve Engeller (derinlik sırasına göre çiz)
+            const drawables = [];
+            for (const o of obstacles) drawables.push({ kind: 'obs', z: o.z, obj: o });
+            for (const c of pickups) drawables.push({ kind: 'coin', z: c.z, obj: c });
+            drawables.sort((a, b) => b.z - a.z);
+
+            for (const item of drawables) {
+              if (item.kind === 'coin') {
+                const c = item.obj;
+                const cx = (c.lane - 1) * 2.4;
+                const p = project(cx, 1.1, c.z);
+                const r = Math.max(3, p.s * 0.34);
+                ctx.fillStyle = '#facc15';
+                ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+                ctx.strokeStyle = '#fef08a'; ctx.lineWidth = Math.max(1, r * 0.2); ctx.stroke();
+              } else {
+                const o = item.obj;
+                const ox = (o.lane - 1) * 2.4;
+                const pB = project(ox, 0, o.z);
+                const bw = pB.s * 1.75;
+                if (o.type === 'LOW') {
+                  const pT = project(ox, 1.2, o.z);
+                  ctx.fillStyle = '#ef4444';
+                  ctx.fillRect(pB.x - bw / 2, pT.y, bw, pB.y - pT.y);
+                  ctx.fillStyle = '#fef08a';
+                  ctx.fillRect(pB.x - bw / 2, pT.y, bw, Math.max(3, (pB.y - pT.y) * 0.22));
+                } else if (o.type === 'HIGH') {
+                  const pMid = project(ox, 1.5, o.z);
+                  const pTop = project(ox, 3.2, o.z);
+                  ctx.fillStyle = '#f59e0b';
+                  ctx.fillRect(pB.x - bw / 2, pTop.y, bw, pMid.y - pTop.y);
+                  ctx.fillStyle = '#78350f';
+                  ctx.fillRect(pB.x - bw / 2, pMid.y, bw * 0.14, pB.y - pMid.y);
+                  ctx.fillRect(pB.x + bw / 2 - bw * 0.14, pMid.y, bw * 0.14, pB.y - pMid.y);
+                } else {
+                  const pTop = project(ox, 3.3, o.z);
+                  ctx.fillStyle = '#dc2626';
+                  ctx.fillRect(pB.x - bw / 2, pTop.y, bw, pB.y - pTop.y);
+                  ctx.strokeStyle = '#fca5a5';
+                  ctx.lineWidth = Math.max(1, pB.s * 0.06);
+                  ctx.strokeRect(pB.x - bw / 2, pTop.y, bw, pB.y - pTop.y);
+                }
+              }
+            }
+
+            // Oyuncu karakteri
+            const pZ = 3.6;
+            const shadow = project(playerX, 0, pZ);
+            ctx.fillStyle = 'rgba(0,0,0,0.5)';
+            ctx.beginPath();
+            ctx.ellipse(shadow.x, shadow.y, shadow.s * 0.55, shadow.s * 0.18, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            const bodyH = slideTimer > 0 ? 0.95 : 1.95;
+            const pFoot = project(playerX, playerY, pZ);
+            const pHead = project(playerX, playerY + bodyH, pZ);
+            const pw = pFoot.s * 0.9;
+            ctx.fillStyle = slideTimer > 0 ? '#38bdf8' : '#22c55e';
+            ctx.fillRect(pFoot.x - pw / 2, pHead.y + pw * 0.35, pw, pFoot.y - (pHead.y + pw * 0.35));
+            ctx.fillStyle = '#fde047';
+            ctx.beginPath();
+            ctx.arc(pHead.x, pHead.y + pw * 0.2, pw * 0.32, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          requestAnimationFrame(loop);
+          </script>
+          </body>
+          </html>
+          """)
+
+          print("Android TV Kamera projesi başarıyla oluşturuldu.")
+          PYEOF
+
+      - name: Build Debug APK with Gradle
+        working-directory: tv_app
+        run: |
+          gradle assembleDebug --no-daemon
+          mkdir -p "$GITHUB_WORKSPACE/build"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/build/MotionTempleTV-Kamera-TCL55C715.apk"
+          ls -lh "$GITHUB_WORKSPACE/build/"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MotionTempleTV-TCL55C715-APK
+          name: MotionTempleTV-Kamera-TCL55C715
           path: build/*.apk
           if-no-files-found: error
