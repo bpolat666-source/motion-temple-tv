@@ -71,7 +71,6 @@ public class MainActivity extends Activity {
             @Override
             public void onMotionUpdate(int lane, float x, float y, boolean jump, boolean slide, int activePixels, int fps) {
                 if (!pageLoaded || usingFallbackWebCam) return;
-                if (!jump && !slide && !jsBusy.compareAndSet(false, true)) return;
 
                 final String js = String.format(
                         Locale.US,
