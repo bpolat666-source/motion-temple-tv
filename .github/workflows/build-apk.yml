@@ -1,338 +1,99 @@
-name: Build Android TV APK (TCL 55C715 GLES3 Stable)
+name: Build Android TV APK (TCL 55C715)
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      godot_version:
-        description: "Godot surumu (auto: GDMP eklentisine gore sec)"
-        required: false
-        default: "4.3"
-        type: choice
-        options:
-          - auto
-          - "4.3"
-          - "4.4"
-      use_gradle_build:
-        description: "Gradle Custom Build (auto: gerekirse otomatik ac)"
-        required: false
-        default: "auto"
-        type: choice
-        options:
-          - auto
-          - "true"
-          - "false"
 
 jobs:
   export-apk:
+    name: export-apk
     runs-on: ubuntu-latest
-    env:
-      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8"
+
     steps:
-      - name: Depoyu indir
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Proje ZIP dosyasini ac ve eski onbellegi temizle
-        run: |
-          set -euo pipefail
-          if [ -f "motion-temple-tv-godot.zip" ]; then
-            echo "motion-temple-tv-godot.zip bulundu, aciliyor..."
-            unzip -q -o "motion-temple-tv-godot.zip" -x ".github/*"
-            rm -f "motion-temple-tv-godot.zip"
-          elif [ ! -f "project.godot" ]; then
-            echo "HATA: Ne motion-temple-tv-godot.zip ne de project.godot bulundu!"
-            exit 1
-          fi
-          rm -rf .godot/shader_cache .godot/vulkan
-          test -f "project.godot"
-          test -f "export_presets.cfg"
-          test -f "scenes/main.tscn"
-
-      - name: Java 17 (JDK) kur
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
-          distribution: "temurin"
-          java-version: "17"
+          distribution: temurin
+          java-version: '17'
 
-      - name: MediaPipe Pose Landmarker Lite modelini indir
+      - name: Force Safe GLES3 Settings for TCL 55C715
         run: |
-          set -euo pipefail
-          mkdir -p assets/models build_logs
-          curl -fsSL -L -o assets/models/pose_landmarker_lite.task \
-            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
-          MODEL_SIZE=$(stat -c%s assets/models/pose_landmarker_lite.task)
-          test "${MODEL_SIZE}" -gt 1000000
+          python3 - << 'EOF'
+          import re, os
 
-      - name: GDMP indir ve surum/Gradle gereksinimini algila
-        id: detect
-        env:
-          INPUT_GODOT: ${{ github.event.inputs.godot_version }}
-          INPUT_GRADLE: ${{ github.event.inputs.use_gradle_build }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          mkdir -p addons _gdmp_tmp build_logs
+          path = "project.godot"
+          if not os.path.exists(path):
+              raise FileNotFoundError("project.godot bulunamadı!")
 
-          GDMP_JSON=$(curl -fsSL \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/j20001970/GDMP/releases/latest" || echo "{}")
+          with open(path, "r", encoding="utf-8") as f:
+              content = f.read()
 
-          GDMP_URL=$(echo "$GDMP_JSON" | python3 -c '
-          import json, os, sys, urllib.request
-          def pick_asset(release):
-              assets = release.get("assets", []) if isinstance(release, dict) else []
-              for check in (
-                  lambda n: n.endswith(".zip") and "android" in n,
-                  lambda n: n.endswith(".zip") and "gdmp" in n,
-                  lambda n: n.endswith(".zip"),
-              ):
-                  for a in assets:
-                      n = a.get("name", "").lower()
-                      if check(n):
-                          return a.get("browser_download_url", ""), release.get("tag_name", "?")
-              return "", ""
-          try:
-              data = json.loads(sys.stdin.read().strip() or "{}")
-          except Exception:
-              data = {}
-          url, tag = pick_asset(data)
-          if not url:
-              try:
-                  token = os.environ.get("GH_TOKEN", "")
-                  headers = {"Accept": "application/vnd.github+json"}
-                  if token:
-                      headers["Authorization"] = "Bearer " + token
-                  req = urllib.request.Request(
-                      "https://api.github.com/repos/j20001970/GDMP/releases?per_page=10",
-                      headers=headers,
-                  )
-                  with urllib.request.urlopen(req, timeout=20) as r:
-                      releases = json.loads(r.read().decode("utf-8"))
-                  for rel in releases:
-                      url, tag = pick_asset(rel)
-                      if url:
-                          break
-              except Exception as e:
-                  print(f"Yedek surum aramasi basarisiz: {e}", file=sys.stderr)
-          print(url)
-          ')
+          def set_key(text, section, key, value):
+              pattern = rf"(?m)^{re.escape(key)}=.*$"
+              if re.search(pattern, text):
+                  return re.sub(pattern, f"{key}={value}", text)
+              sec_header = f"[{section}]"
+              if sec_header in text:
+                  return text.replace(sec_header, f"{sec_header}\n{key}={value}", 1)
+              return text + f"\n\n[{section}]\n{key}={value}\n"
 
-          if [ -n "$GDMP_URL" ]; then
-            curl -fsSL -L -o _gdmp_tmp/gdmp.zip "$GDMP_URL"
-            unzip -q -o _gdmp_tmp/gdmp.zip -d _gdmp_tmp/extracted
-            ADDONS_DIR=$(find _gdmp_tmp/extracted -type d -name "addons" | head -n 1 || true)
-            if [ -n "$ADDONS_DIR" ]; then
-              cp -r "$ADDONS_DIR"/* addons/
-            else
-              EXT_FILE=$(find _gdmp_tmp/extracted -maxdepth 4 -name "*.gdextension" | head -n 1 || true)
-              if [ -n "$EXT_FILE" ]; then
-                mkdir -p addons/GDMP
-                cp -r "$(dirname "$EXT_FILE")"/* addons/GDMP/
-              fi
-            fi
-          else
-            echo "::warning::GDMP paketi bulunamadi. Yedek hareket takibi kullanilacak."
-            rm -rf addons/GDMP
-          fi
-          rm -rf _gdmp_tmp
+          settings = [
+              ("display", "window/size/transparent", "false"),
+              ("display", "window/per_pixel_transparency/allowed", "false"),
+              ("rendering", "renderer/rendering_method", '"gl_compatibility"'),
+              ("rendering", "renderer/rendering_method.mobile", '"gl_compatibility"'),
+              ("rendering", "rendering_device/driver.android", '"opengl3"'),
+              ("rendering", "anti_aliasing/quality/msaa_2d", "0"),
+              ("rendering", "anti_aliasing/quality/msaa_3d", "0"),
+              ("rendering", "anti_aliasing/quality/screen_space_aa", "0"),
+              ("rendering", "viewport/hdr_2d", "false"),
+          ]
 
-          python3 - <<'PYEOF'
-          import os, re, glob
-          in_godot = (os.environ.get("INPUT_GODOT") or "auto").strip()
-          in_gradle = (os.environ.get("INPUT_GRADLE") or "auto").strip()
-          rec_godot = "4.3"
-          for p in glob.glob("addons/**/*.gdextension", recursive=True):
-              with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                  txt = f.read()
-              for maj, mn in re.findall(r'compatibility_minimum\s*=\s*"?(\d+)\.(\d+)', txt):
-                  if (int(maj), int(mn)) >= (4, 4):
-                      rec_godot = "4.4"
-          aar_files = glob.glob("addons/**/*.aar", recursive=True)
-          gradle_files = glob.glob("addons/**/build.gradle*", recursive=True)
-          rec_gradle = "true" if (aar_files or gradle_files) else "false"
-          final_godot = rec_godot if in_godot == "auto" else in_godot
-          final_gradle = rec_gradle if in_gradle == "auto" else in_gradle
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"godot_ver={final_godot}\n")
-              out.write(f"use_gradle={final_gradle}\n")
-          PYEOF
+          for section, key, value in settings:
+              content = set_key(content, section, key, value)
 
-      - name: Debug Keystore olustur
-        run: |
-          set -euo pipefail
-          if [ ! -f "${GITHUB_WORKSPACE}/debug.keystore" ]; then
-            keytool -genkey -v -keystore "${GITHUB_WORKSPACE}/debug.keystore" \
-              -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-      - name: TCL 55C715 (Android 11 / GLES3) APK derleme
-        env:
-          VER: ${{ steps.detect.outputs.godot_ver }}
-          USE_GRADLE: ${{ steps.detect.outputs.use_gradle }}
-        run: |
-          set -euo pipefail
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export JAVA_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
-          mkdir -p build build_logs ~/.config/godot
-
-          TPL_DIR="$HOME/.local/share/godot/export_templates/${VER}.stable"
-          mkdir -p "$TPL_DIR"
-          curl -fsSL -L -o /tmp/godot.zip "https://github.com/godotengine/godot/releases/download/${VER}-stable/Godot_v${VER}-stable_linux.x86_64.zip"
-          unzip -q -o /tmp/godot.zip -d /tmp/godot_bin
-          install -m 0755 "/tmp/godot_bin/Godot_v${VER}-stable_linux.x86_64" /usr/local/bin/godot
-          curl -fsSL -L -o /tmp/templates.tpz "https://github.com/godotengine/godot/releases/download/${VER}-stable/Godot_v${VER}-stable_export_templates.tpz"
-          unzip -q -o /tmp/templates.tpz -d /tmp/godot_tpl
-          mv /tmp/godot_tpl/templates/* "$TPL_DIR/"
-
-          MM=$(echo "$VER" | cut -d. -f1-2)
-          cat <<EOF > "$HOME/.config/godot/editor_settings-${MM}.tres"
-          [gd_resource type="EditorSettings" format=3]
-
-          [resource]
-          export/android/android_sdk_path = "${ANDROID_HOME}"
-          export/android/java_sdk_path = "${JAVA_HOME}"
-          export/android/debug_keystore = "${GITHUB_WORKSPACE}/debug.keystore"
-          export/android/debug_keystore_user = "androiddebugkey"
-          export/android/debug_keystore_pass = "android"
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(content)
+          print("Safe GLES3 ayarları project.godot dosyasına yazıldı.")
           EOF
 
-          TARGET_VER="$VER" TARGET_GRADLE="$USE_GRADLE" python3 - <<'PYEOF'
-          import os, re
-          ver = os.environ["TARGET_VER"]
-          use_gradle = os.environ["TARGET_GRADLE"].lower() == "true"
+      - name: Install Godot 4 & Export Templates
+        run: |
+          GODOT_VERSION="4.3-stable"
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q "Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          mv "Godot_v${GODOT_VERSION}_linux.x86_64" /usr/local/bin/godot
+          chmod +x /usr/local/bin/godot
 
-          with open("project.godot", "r", encoding="utf-8") as f:
-              txt = f.read()
+          mkdir -p ~/.local/share/godot/export_templates/4.3.stable
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          unzip -q "Godot_v${GODOT_VERSION}_export_templates.tpz" -d /tmp/templates
+          mv /tmp/templates/templates/* ~/.local/share/godot/export_templates/4.3.stable/
+          rm -rf /tmp/templates "Godot_v${GODOT_VERSION}_export_templates.tpz" "Godot_v${GODOT_VERSION}_linux.x86_64.zip"
 
-          txt = re.sub(
-              r'config/features=PackedStringArray\([^)]*\)',
-              f'config/features=PackedStringArray("{ver}", "GL Compatibility")',
-              txt,
-          )
+      - name: Setup Android SDK & Debug Keystore
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-          def set_ini_key(src, section, key, value):
-              hdr = f"[{section}]"
-              if hdr not in src:
-                  return src.rstrip() + f"\n\n{hdr}\n{key}={value}\n"
-              pat = re.compile(rf"(\[{re.escape(section)}\][\s\S]*?)(?=\n\[|$)")
-              def repl(m):
-                  block = m.group(1)
-                  kr = re.compile(rf"^{re.escape(key)}=.*$", re.M)
-                  if kr.search(block):
-                      return kr.sub(f"{key}={value}", block)
-                  return block.rstrip() + f"\n{key}={value}"
-              return pat.sub(repl, src, count=1)
-
-          rendering_updates = {
-              "renderer/rendering_method": '"gl_compatibility"',
-              "renderer/rendering_method.mobile": '"gl_compatibility"',
-              "renderer/rendering_method.android": '"gl_compatibility"',
-              "rendering_device/driver": '"opengl3"',
-              "rendering_device/driver.android": '"opengl3"',
-              "gl_compatibility/driver": '"opengl3"',
-              "gl_compatibility/driver.android": '"opengl3"',
-              "anti_aliasing/quality/msaa_2d": "0",
-              "anti_aliasing/quality/msaa_3d": "0",
-              "anti_aliasing/quality/screen_space_aa": "0",
-              "viewport/hdr_2d": "false",
-              "viewport/transparent_background": "false",
-              "textures/vram_compression/import_etc2_astc": "true",
-          }
-          for k, v in rendering_updates.items():
-              txt = set_ini_key(txt, "rendering", k, v)
-
-          txt = set_ini_key(txt, "display", "window/size/transparent", "false")
-          txt = set_ini_key(txt, "display", "window/per_pixel_transparency/allowed", "false")
-          txt = set_ini_key(txt, "display", "window/stretch/mode", '"canvas_items"')
-          txt = set_ini_key(txt, "display", "window/stretch/aspect", '"keep"')
-
-          with open("project.godot", "w", encoding="utf-8") as f:
-              f.write(txt)
-
-          with open("export_presets.cfg", "r", encoding="utf-8") as f:
-              lines = f.read().splitlines()
-
-          def upsert(lines_in, section, updates):
-              out, in_sec, found, seen = [], False, False, set()
-              for line in lines_in:
-                  s = line.strip()
-                  if s.startswith("[") and s.endswith("]"):
-                      if in_sec:
-                          for k, v in updates.items():
-                              if k not in seen:
-                                  out.append(f"{k}={v}")
-                      in_sec = (s == section)
-                      if in_sec:
-                          found = True
-                      out.append(line)
-                      continue
-                  if in_sec and "=" in line:
-                      k = line.split("=", 1)[0].strip()
-                      if k in updates:
-                          out.append(f"{k}={updates[k]}")
-                          seen.add(k)
-                          continue
-                  out.append(line)
-              if in_sec:
-                  for k, v in updates.items():
-                      if k not in seen:
-                          out.append(f"{k}={v}")
-              if not found:
-                  out.append(section)
-                  for k, v in updates.items():
-                      out.append(f"{k}={v}")
-              return out
-
-          lines = upsert(lines, "[preset.0]", {
-              "include_filter": '"*.task,*.tflite,*.json"',
-          })
-          lines = upsert(lines, "[preset.0.options]", {
-              "custom_template/use_custom_build": "false",
-              "gradle_build/use_gradle_build": "true" if use_gradle else "false",
-              "gradle_build/export_format": "0",
-              "architectures/armeabi-v7a": "true",
-              "architectures/arm64-v8a": "true",
-              "xr_features/xr_mode": "0",
-              "permissions/camera": "true",
-          })
-          with open("export_presets.cfg", "w", encoding="utf-8") as f:
-              f.write("\n".join(lines) + "\n")
-          PYEOF
-
-          if [ "$USE_GRADLE" = "true" ]; then
-            mkdir -p android/build
-            unzip -q -o "$TPL_DIR/android_source.zip" -d android/build
-            [ -f "android/build/gradlew" ] && chmod +x android/build/gradlew
-            python3 - <<'PYEOF'
-          import os
-          for p in ("android/build/AndroidManifest.xml", "android/build/src/main/AndroidManifest.xml"):
-              if os.path.isfile(p):
-                  with open(p, "r", encoding="utf-8") as f:
-                      t = f.read()
-                  feats = [
-                      ("android.hardware.camera", '<uses-feature android:name="android.hardware.camera" android:required="false" />'),
-                      ("android.hardware.camera.any", '<uses-feature android:name="android.hardware.camera.any" android:required="false" />'),
-                      ("android.hardware.usb.host", '<uses-feature android:name="android.hardware.usb.host" android:required="false" />'),
-                      ("android.hardware.touchscreen", '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />'),
-                  ]
-                  missing = [tag for name, tag in feats if f'android:name="{name}"' not in t]
-                  if missing and "<application" in t:
-                      t = t.replace("<application", "\n    ".join(missing) + "\n    <application", 1)
-                      with open(p, "w", encoding="utf-8") as f:
-                          f.write(t)
-          PYEOF
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          godot --headless --path . --rendering-driver opengl3 --rendering-method gl_compatibility --import
-          godot --headless --path . --rendering-driver opengl3 --rendering-method gl_compatibility --export-debug "Android TV" "build/MotionTempleTV.apk"
+      - name: Export Android TV APK
+        run: |
+          mkdir -p build
+          godot --headless --export-debug "Android TV" build/MotionTempleTV-TCL55C715-APK.apk
+          ls -lh build/
 
-      - name: APK ciktisini yukle
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MotionTempleTV-TCL55C715-APK
-          path: build/MotionTempleTV.apk
+          path: build/*.apk
           if-no-files-found: error
