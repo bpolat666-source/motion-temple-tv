@@ -74,6 +74,11 @@ public class NativeCameraTracker {
     private float prevNy = 0.5f;
     private boolean hasTrackPrev = false;
 
+    // 1 adım = 1 şerit (delta / referans) durumu
+    private float anchorX = 0.5f;
+    private boolean hasAnchor = false;
+    private long lastStepMs = 0L;
+
     private long lastJumpMs = 0L;
     private long lastSlideMs = 0L;
     private int lastEmittedLane = -1;
@@ -102,6 +107,8 @@ public class NativeCameraTracker {
     public void setExternalLane(int lane) {
         this.trackedLane = Math.max(0, Math.min(2, lane));
         this.lastEmittedLane = this.trackedLane;
+        this.anchorX = this.smoothX;
+        this.hasAnchor = true;
         overlayView.setLane(this.trackedLane);
     }
 
@@ -111,6 +118,8 @@ public class NativeCameraTracker {
         receivedAnyFrame = false;
         hasPrev = false;
         hasTrackPrev = false;
+        hasAnchor = false;
+        lastStepMs = 0L;
         lastEmittedLane = -1;
         frameCounter = 0;
         fpsWindowStart = SystemClock.uptimeMillis();
@@ -429,7 +438,6 @@ public class NativeCameraTracker {
             }
         }
 
-        // Dar 7 sütunluk gövde penceresi (arka kenar çekmesini azaltır)
         int bestCol = W / 2;
         int bestWin = 0;
         final int halfWin = 3;
@@ -470,31 +478,36 @@ public class NativeCameraTracker {
                 float nx = (sumX / (float) bandCount) / W;
                 ny = (sumY / (float) bandCount) / H;
 
-                float vx = hasTrackPrev ? (nx - prevNx) : 0f;
                 float vy = hasTrackPrev ? (ny - prevNy) : 0f;
                 prevNx = nx;
                 prevNy = ny;
                 hasTrackPrev = true;
 
-                if (vx > 0.25f) vx = 0.25f;
-                if (vx < -0.25f) vx = -0.25f;
-
-                // Öncü kenar tahmini: hareket yönüne %55 ileri projeksiyon
-                float predX = nx + vx * 0.55f;
-                if (predX < 0f) predX = 0f;
-                if (predX > 1f) predX = 1f;
-
-                smoothX = smoothX * 0.15f + predX * 0.85f;
+                smoothX = smoothX * 0.22f + nx * 0.78f;
                 trackActive = true;
 
-                // Daraltılmış hızlı şerit eşikleri (küçük adımda anında geçiş)
+                if (!hasAnchor) {
+                    anchorX = smoothX;
+                    hasAnchor = true;
+                }
+
+                float stepDelta = smoothX - anchorX;
+                float stepThreshold = (sIdx == 3) ? 0.085f : (sIdx == 2) ? 0.105f : 0.13f;
                 int lane = trackedLane;
-                if (smoothX < 0.39f) lane = 0;
-                else if (smoothX > 0.61f) lane = 2;
-                else if (lane == 0 && smoothX > 0.44f) lane = 1;
-                else if (lane == 2 && smoothX < 0.56f) lane = 1;
-                else if (lane == 1 && smoothX < 0.41f) lane = 0;
-                else if (lane == 1 && smoothX > 0.59f) lane = 2;
+
+                if ((now - lastStepMs) > 380L) {
+                    if (stepDelta > stepThreshold && lane < 2) {
+                        lane++;
+                        anchorX = smoothX;
+                        lastStepMs = now;
+                    } else if (stepDelta < -stepThreshold && lane > 0) {
+                        lane--;
+                        anchorX = smoothX;
+                        lastStepMs = now;
+                    } else {
+                        anchorX = anchorX * 0.94f + smoothX * 0.06f;
+                    }
+                }
                 trackedLane = lane;
 
                 boolean isJump = (topCount >= SENS_JUMP[sIdx]) || (ny < baseY - 0.11f) || (vy < -0.075f);
@@ -516,12 +529,10 @@ public class NativeCameraTracker {
             hasTrackPrev = false;
         }
 
-        // Overlay'i 15 Hz çiz (UI thread yükünü yarıya indirir, takip 30 FPS kalır)
         if (((overlayTick++) & 1) == 0 || jumpTriggered || slideTriggered || trackedLane != lastEmittedLane) {
             overlayView.updateFrame(activeMask, smoothX, ny, trackActive, trackedLane);
         }
 
-        // WebView'e yalnızca değişiklik anında veya menü el sallama nabzında veri gönder
         boolean stateChanged = (trackedLane != lastEmittedLane) || jumpTriggered || slideTriggered;
         boolean menuPulse = (totalActive > 110) && ((now - lastEmitMs) >= 120L);
         if (stateChanged || menuPulse) {
