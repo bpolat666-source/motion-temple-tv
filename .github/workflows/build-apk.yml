@@ -1,4 +1,4 @@
-name: Build Motion Temple TV APK (Kamera + Mali-470)
+name: Build Motion Temple TV APK (Hızlı Kamera + Mali-470)
 
 on:
   push:
@@ -30,7 +30,7 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Generate Android TV Camera Game Project
+      - name: Generate Fast Camera Android TV Project
         run: |
           python3 - << 'PYEOF'
           import os, struct, zlib, textwrap
@@ -106,8 +106,8 @@ jobs:
                   applicationId "com.motiontemple.tv"
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName "2.0-cam"
+                  versionCode 3
+                  versionName "2.1-fastcam"
               }
 
               buildTypes {
@@ -199,6 +199,7 @@ jobs:
                   s.setDomStorageEnabled(true);
                   s.setMediaPlaybackRequiresUserGesture(false);
                   s.setAllowFileAccess(true);
+                  s.setCacheMode(WebSettings.LOAD_NO_CACHE);
                   webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
                   final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
@@ -303,21 +304,23 @@ jobs:
             html, body { width: 100%; height: 100%; overflow: hidden; background: #070b14; font-family: sans-serif; color: #fff; }
             #game { display: block; width: 100vw; height: 100vh; }
             #hud { position: fixed; top: 18px; left: 24px; z-index: 10; pointer-events: none; }
-            .scoreBox { background: rgba(8,14,28,0.72); border: 2px solid #38bdf8; border-radius: 12px; padding: 10px 18px; display: inline-block; }
+            .scoreBox { background: rgba(8,14,28,0.78); border: 2px solid #38bdf8; border-radius: 12px; padding: 10px 18px; display: inline-block; }
             .scoreVal { font-size: 36px; font-weight: 800; color: #facc15; letter-spacing: 1px; }
             .subVal { font-size: 15px; color: #cbd5e1; margin-top: 2px; }
-            #camBox { position: fixed; top: 18px; right: 24px; width: 256px; background: rgba(8,14,28,0.85); border: 2px solid #22c55e; border-radius: 12px; overflow: hidden; z-index: 10; }
-            #camWrap { position: relative; width: 256px; height: 160px; background: #0f172a; }
+            #camBox { position: fixed; top: 18px; right: 24px; width: 272px; background: rgba(8,14,28,0.88); border: 2px solid #22c55e; border-radius: 12px; overflow: hidden; z-index: 10; }
+            #camWrap { position: relative; width: 272px; height: 170px; background: #0f172a; }
             #camVideo { position: absolute; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
             #camOverlay { position: absolute; width: 100%; height: 100%; top: 0; left: 0; }
-            #camStatus { padding: 6px 10px; font-size: 13px; font-weight: 700; text-align: center; background: #14532d; color: #dcfce7; }
+            #actionBadge { position: absolute; left: 8px; bottom: 8px; padding: 3px 10px; border-radius: 6px; font-size: 13px; font-weight: 800; background: rgba(2,132,199,0.9); color: #fff; display: none; }
+            #camStatus { padding: 6px 8px; font-size: 12px; font-weight: 700; text-align: center; background: #14532d; color: #dcfce7; }
             #camStatus.err { background: #7f1d1d; color: #fee2e2; }
             #camStatus.warn { background: #78350f; color: #fef3c7; }
             #centerMsg { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: rgba(5,10,20,0.68); z-index: 20; text-align: center; padding: 24px; }
             #centerMsg.hidden { display: none; }
-            #centerMsg h1 { font-size: 46px; color: #facc15; margin-bottom: 10px; text-shadow: 0 4px 16px #000; }
-            #centerMsg p { font-size: 20px; color: #e2e8f0; max-width: 680px; line-height: 1.45; }
-            .pill { margin-top: 18px; padding: 12px 26px; border-radius: 999px; background: #0284c7; font-size: 20px; font-weight: 700; border: 2px solid #7dd3fc; }
+            #centerMsg h1 { font-size: 44px; color: #facc15; margin-bottom: 10px; text-shadow: 0 4px 16px #000; }
+            #centerMsg p { font-size: 19px; color: #e2e8f0; max-width: 700px; line-height: 1.45; }
+            .cfgBar { margin-top: 14px; background: rgba(15,23,42,0.9); border: 1px solid #475569; border-radius: 10px; padding: 10px 18px; font-size: 16px; color: #93c5fd; }
+            .pill { margin-top: 16px; padding: 12px 26px; border-radius: 999px; background: #0284c7; font-size: 19px; font-weight: 700; border: 2px solid #7dd3fc; }
           </style>
           </head>
           <body>
@@ -333,14 +336,16 @@ jobs:
           <div id="camBox">
             <div id="camWrap">
               <video id="camVideo" autoplay playsinline muted></video>
-              <canvas id="camOverlay" width="256" height="160"></canvas>
+              <canvas id="camOverlay" width="272" height="170"></canvas>
+              <div id="actionBadge"></div>
             </div>
             <div id="camStatus" class="warn">KAMERA BAŞLATILIYOR...</div>
           </div>
 
           <div id="centerMsg">
             <h1 id="msgTitle">MOTION TEMPLE TV</h1>
-            <p id="msgDesc">Kameranın karşısında SAĞA / SOLA hareket et, ZIPLAMAK için kollarını yukarı kaldır, EĞİLMEK için çömel. (TV kumandası yön tuşları da aktiftir)</p>
+            <p id="msgDesc">SAĞA / SOLA adım atarak şerit değiştir. ZIPLAMAK için kollarını yukarı kaldır, EĞİLMEK için çömel.</p>
+            <div class="cfgBar" id="cfgInfo">HASSASİYET (Sol/Sağ): ORTA | AYNA (Yukarı/Aşağı): AÇIK</div>
             <div class="pill" id="msgBtn">BAŞLAMAK İÇİN OK TUŞUNA BAS VEYA EL SALLA</div>
           </div>
 
@@ -354,10 +359,12 @@ jobs:
           const msgTitle = document.getElementById('msgTitle');
           const msgDesc = document.getElementById('msgDesc');
           const msgBtn = document.getElementById('msgBtn');
+          const cfgInfo = document.getElementById('cfgInfo');
           const camVideo = document.getElementById('camVideo');
           const camOverlay = document.getElementById('camOverlay');
           const octx = camOverlay.getContext('2d');
           const camStatus = document.getElementById('camStatus');
+          const actionBadge = document.getElementById('actionBadge');
 
           function resize() {
             canvas.width = window.innerWidth;
@@ -366,7 +373,34 @@ jobs:
           window.addEventListener('resize', resize);
           resize();
 
-          // --- Ses Efektleri (Web Audio) ---
+          // --- Hassasiyet ve Ayna Ayarları ---
+          const SENS_PRESETS = [
+            { name: 'DÜŞÜK',  mult: 2.6, floor: 20, minCluster: 16, jumpPx: 14, slidePx: 16 },
+            { name: 'ORTA',   mult: 2.0, floor: 14, minCluster: 11, jumpPx: 10, slidePx: 12 },
+            { name: 'YÜKSEK', mult: 1.5, floor: 10, minCluster: 8,  jumpPx: 8,  slidePx: 9  },
+            { name: 'ULTRA',  mult: 1.2, floor: 7,  minCluster: 6,  jumpPx: 6,  slidePx: 7  }
+          ];
+          let sensIdx = Number(localStorage.getItem('mt_sens') || 1);
+          if (sensIdx < 0 || sensIdx >= SENS_PRESETS.length) sensIdx = 1;
+          let mirrorCam = localStorage.getItem('mt_mirror') !== '0';
+
+          function applyCamPrefs() {
+            camVideo.style.transform = mirrorCam ? 'scaleX(-1)' : 'scaleX(1)';
+            cfgInfo.textContent = 'HASSASİYET (Sol/Sağ): ' + SENS_PRESETS[sensIdx].name + '  |  AYNA (Yukarı/Aşağı): ' + (mirrorCam ? 'AÇIK' : 'KAPALI');
+            localStorage.setItem('mt_sens', String(sensIdx));
+            localStorage.setItem('mt_mirror', mirrorCam ? '1' : '0');
+          }
+          applyCamPrefs();
+
+          let badgeUntil = 0;
+          function showBadge(text, bg) {
+            actionBadge.textContent = text;
+            actionBadge.style.background = bg;
+            actionBadge.style.display = 'block';
+            badgeUntil = performance.now() + 450;
+          }
+
+          // --- Ses Efektleri ---
           let audioCtx = null;
           function beep(freq, dur, type='sine', vol=0.08) {
             try {
@@ -383,14 +417,14 @@ jobs:
           }
 
           // --- Oyun Durumu ---
-          let state = 'MENU'; // MENU, PLAY, OVER
+          let state = 'MENU';
           let score = 0, coins = 0;
           let best = Number(localStorage.getItem('mt_best') || 0);
           bestTxt.textContent = best;
 
-          let speed = 26;
+          let speed = 25;
           let dist = 0;
-          let lane = 1; // 0=Sol, 1=Orta, 2=Sağ
+          let lane = 1;
           let playerX = 0;
           let playerY = 0;
           let velY = 0;
@@ -402,9 +436,9 @@ jobs:
 
           function startGame() {
             state = 'PLAY';
-            score = 0; coins = 0; speed = 26; dist = 0;
+            score = 0; coins = 0; speed = 25; dist = 0;
             lane = 1; playerX = 0; playerY = 0; velY = 0; slideTimer = 0;
-            obstacles = []; pickups = []; spawnTimer = 0.6;
+            obstacles = []; pickups = []; spawnTimer = 0.7;
             centerMsg.classList.add('hidden');
             beep(520, 0.14, 'triangle', 0.1);
           }
@@ -418,31 +452,49 @@ jobs:
               bestTxt.textContent = best;
             }
             msgTitle.textContent = 'OYUN BİTTİ';
-            msgDesc.textContent = 'Skor: ' + Math.floor(score) + ' | Toplanan Altın: ' + coins + ' | En İyi: ' + best;
-            msgBtn.textContent = 'TEKRAR BAŞLAMAK İÇİN OK TUŞUNA BAS VEYA HAREKET ET';
+            msgDesc.textContent = 'Skor: ' + Math.floor(score) + ' | Altın: ' + coins + ' | En İyi: ' + best;
+            msgBtn.textContent = 'TEKRAR BAŞLAMAK İÇİN OK TUŞUNA BAS VEYA EL SALLA';
             centerMsg.classList.remove('hidden');
             beep(140, 0.35, 'sawtooth', 0.12);
           }
 
           function doJump() {
             if (state !== 'PLAY') return;
-            if (playerY <= 0.01) {
-              velY = 14.5;
+            if (playerY <= 0.02) {
+              velY = 15.2;
               slideTimer = 0;
-              beep(420, 0.12, 'sine', 0.08);
+              showBadge('ZIPLA!', 'rgba(14,165,233,0.92)');
+              beep(440, 0.11, 'sine', 0.08);
             }
           }
 
           function doSlide() {
             if (state !== 'PLAY') return;
             slideTimer = 0.65;
-            if (playerY > 0) velY = -18;
-            beep(240, 0.10, 'triangle', 0.07);
+            if (playerY > 0) velY = -20;
+            showBadge('EĞİL!', 'rgba(217,119,6,0.92)');
+            beep(230, 0.10, 'triangle', 0.07);
           }
 
           window.tvInput = function(dir) {
-            if (state === 'MENU') { startGame(); return; }
-            if (state === 'OVER') { if (performance.now() > overLockUntil) startGame(); return; }
+            if (state === 'MENU' || state === 'OVER') {
+              if (dir === 'OK') {
+                if (state === 'MENU' || performance.now() > overLockUntil) startGame();
+              } else if (dir === 'LEFT') {
+                sensIdx = (sensIdx + SENS_PRESETS.length - 1) % SENS_PRESETS.length;
+                applyCamPrefs();
+                beep(350, 0.06);
+              } else if (dir === 'RIGHT') {
+                sensIdx = (sensIdx + 1) % SENS_PRESETS.length;
+                applyCamPrefs();
+                beep(450, 0.06);
+              } else if (dir === 'UP' || dir === 'DOWN') {
+                mirrorCam = !mirrorCam;
+                applyCamPrefs();
+                beep(500, 0.06);
+              }
+              return;
+            }
             if (dir === 'LEFT') lane = Math.max(0, lane - 1);
             if (dir === 'RIGHT') lane = Math.min(2, lane + 1);
             if (dir === 'UP') doJump();
@@ -457,18 +509,31 @@ jobs:
             if (e.key === 'Enter') window.tvInput('OK');
           });
 
-          // --- Kamera ve Hareket Takibi ---
+          // --- Yüksek Hızlı Kamera ve Küme Tabanlı Hareket Takibi ---
+          const W = 48, H = 36;
           const workCanvas = document.createElement('canvas');
-          workCanvas.width = 64;
-          workCanvas.height = 48;
+          workCanvas.width = W;
+          workCanvas.height = H;
           const wctx = workCanvas.getContext('2d', { willReadFrequently: true });
-          let prevGray = null;
+
+          const gray = new Uint8Array(W * H);
+          const prevGray = new Uint8Array(W * H);
+          const diffBuf = new Uint8Array(W * H);
+          const colWeight = new Uint16Array(W);
+          let hasPrev = false;
+
           let camReady = false;
+          let lastVideoTime = -1;
+          let lastCamProcess = 0;
+          let camFrames = 0;
+          let camFps = 0;
+          let fpsClock = performance.now();
+
           let smoothX = 0.5;
+          let baseY = 0.52;
           let lastJumpTime = 0;
           let lastSlideTime = 0;
-          let motionEnergy = 0;
-          let motionDot = { x: 0.5, y: 0.5, active: false };
+          let activeTrack = { x: 0.5, y: 0.5, active: false };
 
           async function initCamera() {
             if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -477,6 +542,7 @@ jobs:
               return;
             }
             const tries = [
+              { video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 30, min: 15 } }, audio: false },
               { video: { width: { ideal: 320 }, height: { ideal: 240 } }, audio: false },
               { video: true, audio: false }
             ];
@@ -487,7 +553,7 @@ jobs:
                 camVideo.srcObject = stream;
                 await camVideo.play();
                 camReady = true;
-                camStatus.textContent = 'KAMERA AKTİF (TAKİP AÇIK)';
+                camStatus.textContent = 'KAMERA AKTİF | HAZIRLANIYOR...';
                 camStatus.className = '';
                 return;
               } catch (err) {
@@ -500,80 +566,178 @@ jobs:
           initCamera();
 
           function processCamera(now) {
-            octx.clearRect(0, 0, 256, 160);
-            // Şerit çizgileri
+            if (!camReady || camVideo.readyState < 2) return;
+
+            const vt = camVideo.currentTime;
+            if (vt === lastVideoTime && (now - lastCamProcess) < 42) return;
+            lastVideoTime = vt;
+            lastCamProcess = now;
+
+            camFrames++;
+            if (now - fpsClock >= 1000) {
+              camFps = Math.round((camFrames * 1000) / (now - fpsClock));
+              camFrames = 0;
+              fpsClock = now;
+              const lowFpsWarn = camFps < 12 ? ' (IŞIĞI AÇ!)' : '';
+              camStatus.textContent = camFps + ' FPS | HASS: ' + SENS_PRESETS[sensIdx].name + lowFpsWarn;
+              camStatus.className = camFps < 12 ? 'warn' : '';
+            }
+
+            // 1. Hızlı 48x36 yakalama
+            wctx.save();
+            if (mirrorCam) {
+              wctx.scale(-1, 1);
+              wctx.drawImage(camVideo, -W, 0, W, H);
+            } else {
+              wctx.drawImage(camVideo, 0, 0, W, H);
+            }
+            wctx.restore();
+
+            const data = wctx.getImageData(0, 0, W, H).data;
+            let totalDiff = 0;
+            const len = W * H;
+
+            for (let i = 0, p = 0; i < len; i++, p += 4) {
+              const g = (data[p] * 3 + data[p + 1] * 6 + data[p + 2]) / 10;
+              gray[i] = g;
+              if (hasPrev) {
+                const d = g > prevGray[i] ? (g - prevGray[i]) : (prevGray[i] - g);
+                diffBuf[i] = d;
+                totalDiff += d;
+              }
+              prevGray[i] = g;
+            }
+
+            if (!hasPrev) {
+              hasPrev = true;
+              return;
+            }
+
+            // 2. Uyarlanabilir parazit eşiği
+            const sens = SENS_PRESETS[sensIdx];
+            const meanDiff = totalDiff / len;
+            const thresh = Math.max(sens.floor, meanDiff * sens.mult + 5);
+
+            // Overlay çizimini hazırla
+            octx.clearRect(0, 0, 272, 170);
+            const sx = 272 / W;
+            const sy = 170 / H;
+
+            // Aktif şerit vurgusu
+            octx.fillStyle = 'rgba(56,189,248,0.16)';
+            octx.fillRect(lane * (272 / 3), 0, 272 / 3, 170);
+
+            // Şerit ve Zıpla/Eğil rehber çizgileri
             octx.strokeStyle = 'rgba(56,189,248,0.55)';
             octx.lineWidth = 1.5;
             octx.beginPath();
-            octx.moveTo(85, 0); octx.lineTo(85, 160);
-            octx.moveTo(171, 0); octx.lineTo(171, 160);
+            octx.moveTo(272 / 3, 0); octx.lineTo(272 / 3, 170);
+            octx.moveTo(272 * 2 / 3, 0); octx.lineTo(272 * 2 / 3, 170);
             octx.stroke();
 
-            if (!camReady || camVideo.readyState < 2) return;
+            octx.strokeStyle = 'rgba(250,204,21,0.45)';
+            octx.setLineDash([4, 4]);
+            octx.beginPath();
+            octx.moveTo(0, 10 * sy); octx.lineTo(272, 10 * sy);
+            octx.moveTo(0, 26 * sy); octx.lineTo(272, 26 * sy);
+            octx.stroke();
+            octx.setLineDash([]);
 
-            wctx.save();
-            wctx.scale(-1, 1);
-            wctx.drawImage(camVideo, -64, 0, 64, 48);
-            wctx.restore();
+            colWeight.fill(0);
+            let totalActive = 0;
+            octx.fillStyle = 'rgba(34,197,94,0.72)';
 
-            const data = wctx.getImageData(0, 0, 64, 48).data;
-            const gray = new Uint8Array(64 * 48);
-            let sumX = 0, sumY = 0, count = 0;
-            let topCount = 0, botCount = 0;
-
-            for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
-              const g = (data[p] * 3 + data[p+1] * 6 + data[p+2]) / 10;
-              gray[i] = g;
-              if (prevGray) {
-                const diff = Math.abs(g - prevGray[i]);
-                if (diff > 24) {
-                  const x = i % 64;
-                  const y = (i - x) / 64;
-                  sumX += x;
-                  sumY += y;
-                  count++;
-                  if (y < 14) topCount++;
-                  if (y > 35) botCount++;
+            for (let y = 0; y < H; y++) {
+              const rowOff = y * W;
+              for (let x = 0; x < W; x++) {
+                if (diffBuf[rowOff + x] > thresh) {
+                  colWeight[x]++;
+                  totalActive++;
+                  octx.fillRect(x * sx, y * sy, sx, sy);
                 }
               }
             }
-            prevGray = gray;
-            motionEnergy = count;
 
-            if (count > 38) {
-              const nx = (sumX / count) / 64;
-              const ny = (sumY / count) / 48;
-              smoothX = smoothX * 0.65 + nx * 0.35;
-              motionDot = { x: smoothX, y: ny, active: true };
+            // 3. Gövde kümesi (en yoğun 9 sütunluk pencere) bulma -> paraziti eler
+            let bestCol = Math.floor(W / 2);
+            let bestWin = 0;
+            const halfWin = 4;
+            for (let c = halfWin; c < W - halfWin; c++) {
+              let sum = 0;
+              for (let k = c - halfWin; k <= c + halfWin; k++) sum += colWeight[k];
+              if (sum > bestWin) {
+                bestWin = sum;
+                bestCol = c;
+              }
+            }
 
-              if (state === 'MENU' && count > 180) {
-                startGame();
-              } else if (state === 'OVER' && now > overLockUntil && count > 220) {
-                startGame();
-              } else if (state === 'PLAY') {
-                if (smoothX < 0.34) lane = 0;
-                else if (smoothX > 0.66) lane = 2;
-                else lane = 1;
+            if (bestWin >= sens.minCluster) {
+              const xMin = Math.max(0, bestCol - 6);
+              const xMax = Math.min(W - 1, bestCol + 6);
+              let sumX = 0, sumY = 0, bandCount = 0;
+              let topCount = 0, botCount = 0;
 
-                if (topCount > 55 && now - lastJumpTime > 700) {
-                  lastJumpTime = now;
-                  doJump();
-                } else if (botCount > 65 && now - lastSlideTime > 700) {
-                  lastSlideTime = now;
-                  doSlide();
+              for (let y = 0; y < H; y++) {
+                const rowOff = y * W;
+                for (let x = xMin; x <= xMax; x++) {
+                  if (diffBuf[rowOff + x] > thresh) {
+                    sumX += x;
+                    sumY += y;
+                    bandCount++;
+                    if (y < 10) topCount++;
+                    if (y >= 26) botCount++;
+                  }
+                }
+              }
+
+              if (bandCount >= sens.minCluster) {
+                const nx = (sumX / bandCount) / W;
+                const ny = (sumY / bandCount) / H;
+
+                // Hızlı tepkili yumuşatma (gecikmesiz)
+                smoothX = smoothX * 0.32 + nx * 0.68;
+                activeTrack = { x: smoothX, y: ny, active: true };
+
+                if (state === 'MENU' && (topCount >= sens.jumpPx || totalActive > 110)) {
+                  startGame();
+                } else if (state === 'OVER' && now > overLockUntil && (topCount >= sens.jumpPx || totalActive > 130)) {
+                  startGame();
+                } else if (state === 'PLAY') {
+                  // Titremeyi önleyen histerezisli şerit geçişi
+                  if (smoothX < 0.31) lane = 0;
+                  else if (smoothX > 0.69) lane = 2;
+                  else if (lane === 0 && smoothX > 0.39) lane = 1;
+                  else if (lane === 2 && smoothX < 0.61) lane = 1;
+                  else if (lane === 1 && smoothX < 0.35) lane = 0;
+                  else if (lane === 1 && smoothX > 0.65) lane = 2;
+
+                  // Zıplama ve Eğilme algılama
+                  const isJump = (topCount >= sens.jumpPx) || (ny < baseY - 0.14);
+                  const isSlide = ((botCount >= sens.slidePx) && topCount < 4) || (ny > baseY + 0.15);
+
+                  if (isJump && (now - lastJumpTime) > 450) {
+                    lastJumpTime = now;
+                    doJump();
+                  } else if (isSlide && (now - lastSlideTime) > 450) {
+                    lastSlideTime = now;
+                    doSlide();
+                  } else if (playerY <= 0.01 && slideTimer <= 0) {
+                    // Normal duruş yüksekliğini yavaşça öğren
+                    baseY = baseY * 0.96 + ny * 0.04;
+                  }
                 }
               }
             } else {
-              motionDot.active = false;
+              activeTrack.active = false;
             }
 
-            // Hedef işareti çiz
-            if (motionDot.active) {
-              octx.fillStyle = '#22c55e';
+            // Kilitlenen nokta göstergesi
+            if (activeTrack.active) {
+              octx.fillStyle = '#facc15';
               octx.beginPath();
-              octx.arc(motionDot.x * 256, motionDot.y * 160, 8, 0, Math.PI * 2);
+              octx.arc(activeTrack.x * 272, activeTrack.y * 170, 7, 0, Math.PI * 2);
               octx.fill();
-              octx.strokeStyle = '#ffffff';
+              octx.strokeStyle = '#000';
               octx.lineWidth = 2;
               octx.stroke();
             }
@@ -603,27 +767,28 @@ jobs:
 
           // --- Ana Döngü ---
           let lastTime = performance.now();
-          let camTick = 0;
 
           function loop(now) {
             const dt = Math.min(0.05, (now - lastTime) / 1000);
             lastTime = now;
 
-            camTick += dt;
-            if (camTick >= 0.06) { // ~16 FPS kamera analizi (Mali-470 için hafif ve akıcı)
-              camTick = 0;
-              processCamera(now);
+            if (badgeUntil && now > badgeUntil) {
+              actionBadge.style.display = 'none';
+              badgeUntil = 0;
             }
 
+            // Her karede yeni kamera verisi var mı diye anında kontrol et
+            processCamera(now);
+
             if (state === 'PLAY') {
-              speed = Math.min(52, speed + dt * 0.55);
+              speed = Math.min(50, speed + dt * 0.5);
               dist += speed * dt;
               score += speed * dt * 0.6;
               scoreTxt.textContent = Math.floor(score);
               coinTxt.textContent = coins;
 
               const targetX = (lane - 1) * 2.4;
-              playerX += (targetX - playerX) * Math.min(1, dt * 13);
+              playerX += (targetX - playerX) * Math.min(1, dt * 22);
 
               if (playerY > 0 || velY > 0) {
                 playerY += velY * dt;
@@ -635,7 +800,7 @@ jobs:
               spawnTimer -= dt;
               if (spawnTimer <= 0) {
                 spawnWave();
-                spawnTimer = Math.max(0.62, 1.35 - (speed - 26) * 0.02);
+                spawnTimer = Math.max(0.65, 1.38 - (speed - 25) * 0.02);
               }
 
               for (let i = obstacles.length - 1; i >= 0; i--) {
@@ -643,8 +808,8 @@ jobs:
                 o.z -= speed * dt;
                 if (o.z < 4.6 && o.z > 2.4) {
                   const ox = (o.lane - 1) * 2.4;
-                  if (Math.abs(playerX - ox) < 1.05) {
-                    const hitLow = (o.type === 'LOW' && playerY < 1.15);
+                  if (Math.abs(playerX - ox) < 1.0) {
+                    const hitLow = (o.type === 'LOW' && playerY < 1.1);
                     const hitHigh = (o.type === 'HIGH' && slideTimer <= 0);
                     const hitPillar = (o.type === 'PILLAR');
                     if (hitLow || hitHigh || hitPillar) {
@@ -678,7 +843,6 @@ jobs:
 
           function drawScene() {
             const w = canvas.width, h = canvas.height;
-            // Gökyüzü / Tapınak atmosferi
             const sky = ctx.createLinearGradient(0, 0, 0, h * 0.55);
             sky.addColorStop(0, '#091024');
             sky.addColorStop(0.6, '#1e293b');
@@ -686,11 +850,9 @@ jobs:
             ctx.fillStyle = sky;
             ctx.fillRect(0, 0, w, h);
 
-            // Zemin arka planı
             ctx.fillStyle = '#1c1917';
             ctx.fillRect(0, h * 0.44, w, h * 0.56);
 
-            // 3D Yol şeritleri
             const farL = project(-3.9, 0, 80), farR = project(3.9, 0, 80);
             const nearL = project(-3.9, 0, 2), nearR = project(3.9, 0, 2);
             ctx.fillStyle = '#292524';
@@ -699,7 +861,6 @@ jobs:
             ctx.lineTo(nearR.x, nearR.y); ctx.lineTo(nearL.x, nearL.y);
             ctx.closePath(); ctx.fill();
 
-            // Yatay taş çizgileri ve yan sütunlar
             const offset = dist % 6;
             for (let z = 78 - offset; z >= 2; z -= 6) {
               const pL = project(-3.9, 0, z), pR = project(3.9, 0, z);
@@ -707,7 +868,6 @@ jobs:
               ctx.lineWidth = Math.max(1, pL.s * 0.04);
               ctx.beginPath(); ctx.moveTo(pL.x, pL.y); ctx.lineTo(pR.x, pR.y); ctx.stroke();
 
-              // Sol & Sağ tapınak sütunları
               for (const side of [-4.6, 4.6]) {
                 const baseP = project(side, 0, z);
                 const topP = project(side, 5.2, z);
@@ -721,7 +881,6 @@ jobs:
               }
             }
 
-            // Şerit ayırıcı çizgiler
             for (const lx of [-1.2, 1.2]) {
               const f = project(lx, 0, 80), n = project(lx, 0, 2);
               ctx.strokeStyle = 'rgba(56,189,248,0.45)';
@@ -729,7 +888,6 @@ jobs:
               ctx.beginPath(); ctx.moveTo(f.x, f.y); ctx.lineTo(n.x, n.y); ctx.stroke();
             }
 
-            // Altınlar ve Engeller (derinlik sırasına göre çiz)
             const drawables = [];
             for (const o of obstacles) drawables.push({ kind: 'obs', z: o.z, obj: o });
             for (const c of pickups) drawables.push({ kind: 'coin', z: c.z, obj: c });
@@ -774,7 +932,6 @@ jobs:
               }
             }
 
-            // Oyuncu karakteri
             const pZ = 3.6;
             const shadow = project(playerX, 0, pZ);
             ctx.fillStyle = 'rgba(0,0,0,0.5)';
@@ -800,7 +957,7 @@ jobs:
           </html>
           """)
 
-          print("Android TV Kamera projesi başarıyla oluşturuldu.")
+          print("Hızlı kameralı Android TV projesi oluşturuldu.")
           PYEOF
 
       - name: Build Debug APK with Gradle
@@ -808,12 +965,12 @@ jobs:
         run: |
           gradle assembleDebug --no-daemon
           mkdir -p "$GITHUB_WORKSPACE/build"
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/build/MotionTempleTV-Kamera-TCL55C715.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/build/MotionTempleTV-HizliKamera-TCL55C715.apk"
           ls -lh "$GITHUB_WORKSPACE/build/"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MotionTempleTV-Kamera-TCL55C715
+          name: MotionTempleTV-HizliKamera-TCL55C715
           path: build/*.apk
           if-no-files-found: error
