@@ -99,7 +99,7 @@
       this.score += this.speed * dt * 0.62;
 
       const targetX = (this.lane - 1) * 2.4;
-      this.playerX += (targetX - this.playerX) * Math.min(1, dt * 24);
+      this.playerX += (targetX - this.playerX) * Math.min(1, dt * 38);
 
       if (this.playerY > 0 || this.velY > 0) {
         this.playerY += this.velY * dt;
