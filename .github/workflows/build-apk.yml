@@ -20,14 +20,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Force Safe GLES3 Settings for TCL 55C715
+      - name: Find project.godot & Force Safe GLES3 Settings
         run: |
           python3 - << 'EOF'
-          import re, os
+          import re, os, glob
 
-          path = "project.godot"
-          if not os.path.exists(path):
-              raise FileNotFoundError("project.godot bulunamadı!")
+          matches = glob.glob("**/project.godot", recursive=True)
+          if not matches:
+              print("Depodaki mevcut dosyalar:")
+              for root, dirs, files in os.walk("."):
+                  if ".git" in root:
+                      continue
+                  for name in files:
+                      print(os.path.join(root, name))
+              raise FileNotFoundError("Depoda hiçbir klasörde project.godot bulunamadı!")
+
+          path = matches[0]
+          project_dir = os.path.dirname(path) or "."
+          print(f"project.godot bulundu: {path}")
+
+          with open("GITHUB_ENV", "a") if False else open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"PROJECT_DIR={project_dir}\n")
 
           with open(path, "r", encoding="utf-8") as f:
               content = f.read()
@@ -58,7 +71,7 @@ jobs:
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
-          print("Safe GLES3 ayarları project.godot dosyasına yazıldı.")
+          print("Safe GLES3 ayarları başarıyla yazıldı.")
           EOF
 
       - name: Install Godot 4 & Export Templates
@@ -88,7 +101,7 @@ jobs:
       - name: Export Android TV APK
         run: |
           mkdir -p build
-          godot --headless --export-debug "Android TV" build/MotionTempleTV-TCL55C715-APK.apk
+          godot --headless --path "$PROJECT_DIR" --export-debug "Android TV" "$GITHUB_WORKSPACE/build/MotionTempleTV-TCL55C715-APK.apk"
           ls -lh build/
 
       - name: Upload APK Artifact
