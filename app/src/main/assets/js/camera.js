@@ -1,9 +1,9 @@
 (function () {
   const SENS_PRESETS = [
-    { name: 'DÜŞÜK',  mult: 2.5, floor: 19, minCluster: 15, jumpPx: 13, slidePx: 15 },
-    { name: 'ORTA',   mult: 1.9, floor: 13, minCluster: 10, jumpPx: 9,  slidePx: 11 },
-    { name: 'YÜKSEK', mult: 1.45, floor: 9, minCluster: 7,  jumpPx: 7,  slidePx: 8  },
-    { name: 'ULTRA',  mult: 1.15, floor: 6, minCluster: 5,  jumpPx: 5,  slidePx: 6  }
+    { name: 'DÜŞÜK',  mult: 2.5,  floor: 19, minCluster: 15, jumpPx: 13, slidePx: 15 },
+    { name: 'ORTA',   mult: 1.9,  floor: 13, minCluster: 10, jumpPx: 9,  slidePx: 11 },
+    { name: 'YÜKSEK', mult: 1.45, floor: 9,  minCluster: 7,  jumpPx: 7,  slidePx: 8  },
+    { name: 'ULTRA',  mult: 1.15, floor: 6,  minCluster: 5,  jumpPx: 5,  slidePx: 6  }
   ];
 
   class CameraController {
@@ -43,6 +43,9 @@
       this.fpsClock = performance.now();
       this.smoothX = 0.5;
       this.baseY = 0.52;
+      this.anchorX = 0.5;
+      this.hasAnchor = false;
+      this.lastStepTime = 0;
       this.lastJumpTime = 0;
       this.lastSlideTime = 0;
       this.activeTrack = { x: 0.5, y: 0.5, active: false };
@@ -252,15 +255,30 @@
         if (bandCount >= sens.minCluster) {
           const nx = (sumX / bandCount) / W;
           const ny = (sumY / bandCount) / H;
-          this.smoothX = this.smoothX * 0.28 + nx * 0.72;
+          this.smoothX = this.smoothX * 0.22 + nx * 0.78;
           this.activeTrack = { x: this.smoothX, y: ny, active: true };
 
-          if (this.smoothX < 0.31) lane = 0;
-          else if (this.smoothX > 0.69) lane = 2;
-          else if (lane === 0 && this.smoothX > 0.39) lane = 1;
-          else if (lane === 2 && this.smoothX < 0.61) lane = 1;
-          else if (lane === 1 && this.smoothX < 0.35) lane = 0;
-          else if (lane === 1 && this.smoothX > 0.65) lane = 2;
+          if (!this.hasAnchor) {
+            this.anchorX = this.smoothX;
+            this.hasAnchor = true;
+          }
+
+          const stepDelta = this.smoothX - this.anchorX;
+          const stepThreshold = this.sensIdx === 3 ? 0.085 : (this.sensIdx === 2 ? 0.105 : 0.13);
+
+          if ((now - this.lastStepTime) > 380) {
+            if (stepDelta > stepThreshold && lane < 2) {
+              lane++;
+              this.anchorX = this.smoothX;
+              this.lastStepTime = now;
+            } else if (stepDelta < -stepThreshold && lane > 0) {
+              lane--;
+              this.anchorX = this.smoothX;
+              this.lastStepTime = now;
+            } else {
+              this.anchorX = this.anchorX * 0.94 + this.smoothX * 0.06;
+            }
+          }
 
           const isJump = (topCount >= sens.jumpPx) || (ny < this.baseY - 0.14);
           const isSlide = ((botCount >= sens.slidePx) && topCount < 4) || (ny > this.baseY + 0.15);
