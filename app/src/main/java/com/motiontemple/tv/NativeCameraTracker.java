@@ -32,14 +32,11 @@ public class NativeCameraTracker {
         void onFallbackRequired(String reason);
     }
 
-    private static final int W = CameraOverlayView.GRID_W;
-    private static final int H = CameraOverlayView.GRID_H;
+    private static final int W = CameraOverlayView.GRID_W; // 48
+    private static final int H = CameraOverlayView.GRID_H; // 36
 
-    private static final float[] SENS_MULT = {2.5f, 1.9f, 1.45f, 1.15f};
-    private static final int[] SENS_FLOOR = {19, 13, 9, 6};
-    private static final int[] SENS_CLUSTER = {14, 9, 7, 5};
-    private static final int[] SENS_JUMP = {12, 8, 6, 5};
-    private static final int[] SENS_SLIDE = {14, 10, 8, 6};
+    private static final int[] DIFF_THRESH = {26, 20, 15, 11};
+    private static final int[] ZONE_MIN = {14, 10, 7, 5};
     private static final String[] SENS_NAMES = {"DÜŞÜK", "ORTA", "YÜKSEK", "ULTRA"};
 
     private final Context context;
@@ -61,24 +58,16 @@ public class NativeCameraTracker {
     private volatile boolean mirror = true;
     private volatile int trackedLane = 1;
 
-    private final int[] gray = new int[W * H];
     private final int[] prevGray = new int[W * H];
-    private final int[] diffBuf = new int[W * H];
-    private final int[] colWeight = new int[W];
     private final boolean[] activeMask = new boolean[W * H];
+    private final int[] zoneScore = new int[9];
     private boolean hasPrev = false;
 
-    private float smoothX = 0.5f;
-    private float baseY = 0.52f;
-    private float prevNx = 0.5f;
-    private float prevNy = 0.5f;
-    private boolean hasTrackPrev = false;
-
-    private long lastStepMs = 0L;
+    private int candidateLane = 1;
+    private int candidateStreak = 0;
     private long lastJumpMs = 0L;
     private long lastSlideMs = 0L;
     private int lastEmittedLane = -1;
-    private long lastEmitMs = 0L;
     private int overlayTick = 0;
 
     private int frameCounter = 0;
@@ -102,6 +91,8 @@ public class NativeCameraTracker {
 
     public void setExternalLane(int lane) {
         this.trackedLane = Math.max(0, Math.min(2, lane));
+        this.candidateLane = this.trackedLane;
+        this.candidateStreak = 0;
         this.lastEmittedLane = this.trackedLane;
         overlayView.setLane(this.trackedLane);
     }
@@ -111,8 +102,7 @@ public class NativeCameraTracker {
         running = true;
         receivedAnyFrame = false;
         hasPrev = false;
-        hasTrackPrev = false;
-        lastStepMs = 0L;
+        candidateStreak = 0;
         lastEmittedLane = -1;
         frameCounter = 0;
         fpsWindowStart = SystemClock.uptimeMillis();
@@ -154,38 +144,12 @@ public class NativeCameraTracker {
 
     public void stop() {
         running = false;
-        if (bgHandler != null) {
-            bgHandler.removeCallbacksAndMessages(null);
-        }
-        try {
-            if (captureSession != null) {
-                captureSession.close();
-                captureSession = null;
-            }
-        } catch (Throwable ignored) {}
-        try {
-            if (cameraDevice != null) {
-                cameraDevice.close();
-                cameraDevice = null;
-            }
-        } catch (Throwable ignored) {}
-        try {
-            if (imageReader != null) {
-                imageReader.close();
-                imageReader = null;
-            }
-        } catch (Throwable ignored) {}
-        try {
-            if (previewSurface != null) {
-                previewSurface.release();
-                previewSurface = null;
-            }
-        } catch (Throwable ignored) {}
-        if (bgThread != null) {
-            bgThread.quitSafely();
-            bgThread = null;
-            bgHandler = null;
-        }
+        if (bgHandler != null) bgHandler.removeCallbacksAndMessages(null);
+        try { if (captureSession != null) { captureSession.close(); captureSession = null; } } catch (Throwable ignored) {}
+        try { if (cameraDevice != null) { cameraDevice.close(); cameraDevice = null; } } catch (Throwable ignored) {}
+        try { if (imageReader != null) { imageReader.close(); imageReader = null; } } catch (Throwable ignored) {}
+        try { if (previewSurface != null) { previewSurface.release(); previewSurface = null; } } catch (Throwable ignored) {}
+        if (bgThread != null) { bgThread.quitSafely(); bgThread = null; bgHandler = null; }
     }
 
     private void triggerFallback(String reason) {
@@ -200,23 +164,14 @@ public class NativeCameraTracker {
         bgHandler.post(() -> {
             try {
                 CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-                if (manager == null) {
-                    triggerFallback("CameraManager yok");
-                    return;
-                }
+                if (manager == null) { triggerFallback("CameraManager yok"); return; }
                 String[] ids = manager.getCameraIdList();
-                if (ids == null || ids.length == 0) {
-                    triggerFallback("USB/TV kamera bulunamadı");
-                    return;
-                }
+                if (ids == null || ids.length == 0) { triggerFallback("Kamera bulunamadı"); return; }
 
                 String selectedId = pickCameraId(manager, ids);
                 CameraCharacteristics chars = manager.getCameraCharacteristics(selectedId);
                 StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                if (map == null) {
-                    triggerFallback("Kamera akış haritası yok");
-                    return;
-                }
+                if (map == null) { triggerFallback("Kamera akış haritası yok"); return; }
 
                 bestFpsRange = chooseBestFpsRange(chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES));
                 Size yuvSize = chooseBestSize(map.getOutputSizes(ImageFormat.YUV_420_888));
@@ -230,9 +185,7 @@ public class NativeCameraTracker {
                     Image img = null;
                     try {
                         img = reader.acquireLatestImage();
-                        if (img != null && running) {
-                            processYuvImage(img);
-                        }
+                        if (img != null && running) processYuvImage(img);
                     } catch (Throwable ignored) {
                     } finally {
                         if (img != null) img.close();
@@ -244,10 +197,7 @@ public class NativeCameraTracker {
                 manager.openCamera(selectedId, new CameraDevice.StateCallback() {
                     @Override
                     public void onOpened(CameraDevice camera) {
-                        if (!running) {
-                            camera.close();
-                            return;
-                        }
+                        if (!running) { camera.close(); return; }
                         cameraDevice = camera;
                         createCaptureSession();
                     }
@@ -264,9 +214,8 @@ public class NativeCameraTracker {
                         triggerFallback("Camera2 hata kodu: " + error);
                     }
                 }, bgHandler);
-
             } catch (CameraAccessException | RuntimeException e) {
-                triggerFallback("Camera2 başlatma hatası: " + e.getMessage());
+                triggerFallback("Camera2 hatası: " + e.getMessage());
             }
         });
     }
@@ -279,9 +228,7 @@ public class NativeCameraTracker {
             reqBuilder.addTarget(imageReader.getSurface());
             reqBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
             if (bestFpsRange != null) {
-                try {
-                    reqBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestFpsRange);
-                } catch (Throwable ignored) {}
+                try { reqBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestFpsRange); } catch (Throwable ignored) {}
             }
 
             cameraDevice.createCaptureSession(
@@ -293,7 +240,7 @@ public class NativeCameraTracker {
                             captureSession = session;
                             try {
                                 captureSession.setRepeatingRequest(reqBuilder.build(), null, bgHandler);
-                                listener.onStatusChanged("NATIVE KAMERA AKTİF", 0);
+                                listener.onStatusChanged("9 BÖLGE AKTİF", 0);
                             } catch (CameraAccessException | RuntimeException e) {
                                 triggerFallback("Önizleme başlatılamadı");
                             }
@@ -301,7 +248,7 @@ public class NativeCameraTracker {
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession session) {
-                            triggerFallback("Kamera oturumu yapılandırılamadı");
+                            triggerFallback("Kamera oturumu başarısız");
                         }
                     },
                     bgHandler
@@ -332,10 +279,7 @@ public class NativeCameraTracker {
             int lo = r.getLower();
             if (hi > 60) continue;
             int score = hi * 100 + lo;
-            if (score > bestScore) {
-                bestScore = score;
-                best = r;
-            }
+            if (score > bestScore) { bestScore = score; best = r; }
         }
         return best;
     }
@@ -345,15 +289,10 @@ public class NativeCameraTracker {
         Size best = sizes[0];
         int bestScore = Integer.MAX_VALUE;
         for (Size s : sizes) {
-            int w = s.getWidth();
-            int h = s.getHeight();
+            int w = s.getWidth(), h = s.getHeight();
             if (w < 160 || h < 120) continue;
-            int score = Math.abs(w - 320) + Math.abs(h - 240);
-            if (w > 640) score += 2000;
-            if (score < bestScore) {
-                bestScore = score;
-                best = s;
-            }
+            int score = Math.abs(w - 320) + Math.abs(h - 240) + (w > 640 ? 2000 : 0);
+            if (score < bestScore) { bestScore = score; best = s; }
         }
         return best;
     }
@@ -368,43 +307,45 @@ public class NativeCameraTracker {
             currentFps = Math.round((frameCounter * 1000f) / elapsed);
             frameCounter = 0;
             fpsWindowStart = now;
-            String warn = currentFps < 12 ? " (IŞIĞI AÇ!)" : "";
-            listener.onStatusChanged(
-                    currentFps + " FPS | TURBO | " + SENS_NAMES[sensIdx] + warn,
-                    currentFps < 12 ? 1 : 0
-            );
+            listener.onStatusChanged(currentFps + " FPS | 9-BÖLGE | " + SENS_NAMES[sensIdx], currentFps < 12 ? 1 : 0);
         }
 
         Image.Plane yPlane = img.getPlanes()[0];
         ByteBuffer yBuf = yPlane.getBuffer();
-        int imgW = img.getWidth();
-        int imgH = img.getHeight();
-        int rowStride = yPlane.getRowStride();
-        int pixelStride = yPlane.getPixelStride();
-        int limit = yBuf.limit();
+        int imgW = img.getWidth(), imgH = img.getHeight();
+        int rowStride = yPlane.getRowStride(), pixelStride = yPlane.getPixelStride(), limit = yBuf.limit();
 
-        int totalDiff = 0;
+        int sIdx = this.sensIdx;
+        int thresh = DIFF_THRESH[sIdx];
+        int zoneMin = ZONE_MIN[sIdx];
         boolean doMirror = this.mirror;
 
+        Arrays.fill(zoneScore, 0);
+        int totalActive = 0;
+
         for (int gy = 0; gy < H; gy++) {
+            int rowZone = (gy < H / 3) ? 0 : ((gy < (H * 2) / 3) ? 3 : 6);
             int srcY = (gy * imgH) / H;
             int rowBase = srcY * rowStride;
             int dstRow = gy * W;
+
             for (int gx = 0; gx < W; gx++) {
+                int colZone = (gx < W / 3) ? 0 : ((gx < (W * 2) / 3) ? 1 : 2);
                 int sxGrid = doMirror ? (W - 1 - gx) : gx;
                 int srcX = (sxGrid * imgW) / W;
                 int idx = rowBase + srcX * pixelStride;
                 int lum = (idx >= 0 && idx < limit) ? (yBuf.get(idx) & 0xFF) : 0;
 
                 int pos = dstRow + gx;
-                gray[pos] = lum;
-                if (hasPrev) {
-                    int d = lum - prevGray[pos];
-                    if (d < 0) d = -d;
-                    diffBuf[pos] = d;
-                    totalDiff += d;
-                }
+                int d = hasPrev ? Math.abs(lum - prevGray[pos]) : 0;
                 prevGray[pos] = lum;
+
+                boolean on = hasPrev && (d > thresh);
+                activeMask[pos] = on;
+                if (on) {
+                    zoneScore[rowZone + colZone]++;
+                    totalActive++;
+                }
             }
         }
 
@@ -413,124 +354,78 @@ public class NativeCameraTracker {
             return;
         }
 
-        int sIdx = this.sensIdx;
-        float meanDiff = totalDiff / (float) (W * H);
-        int thresh = Math.max(SENS_FLOOR[sIdx], Math.round(meanDiff * SENS_MULT[sIdx] + 4f));
+        int topSum = zoneScore[0] + zoneScore[1] + zoneScore[2];
+        int midSum = zoneScore[3] + zoneScore[4] + zoneScore[5];
+        int botSum = zoneScore[6] + zoneScore[7] + zoneScore[8];
 
-        Arrays.fill(colWeight, 0);
-        int totalActive = 0;
-        for (int y = 0; y < H; y++) {
-            int off = y * W;
-            for (int x = 0; x < W; x++) {
-                boolean on = diffBuf[off + x] > thresh;
-                activeMask[off + x] = on;
-                if (on) {
-                    colWeight[x]++;
-                    totalActive++;
+        // Şerit: önce orta satır (3,4,5), boşsa alt satır (6,7,8)
+        int bestLane = trackedLane;
+        int bestLaneVal = 0;
+        if (midSum >= zoneMin) {
+            bestLane = 0;
+            bestLaneVal = zoneScore[3];
+            for (int c = 1; c < 3; c++) {
+                if (zoneScore[3 + c] > bestLaneVal) {
+                    bestLaneVal = zoneScore[3 + c];
+                    bestLane = c;
+                }
+            }
+        } else if (botSum >= zoneMin) {
+            bestLane = 0;
+            bestLaneVal = zoneScore[6];
+            for (int c = 1; c < 3; c++) {
+                if (zoneScore[6 + c] > bestLaneVal) {
+                    bestLaneVal = zoneScore[6 + c];
+                    bestLane = c;
                 }
             }
         }
 
-        int bestCol = W / 2;
-        int bestWin = 0;
-        final int halfWin = 3;
-        for (int c = halfWin; c < W - halfWin; c++) {
-            int sum = 0;
-            for (int k = c - halfWin; k <= c + halfWin; k++) sum += colWeight[k];
-            if (sum > bestWin) {
-                bestWin = sum;
-                bestCol = c;
-            }
-        }
-
-        boolean trackActive = false;
-        boolean jumpTriggered = false;
-        boolean slideTriggered = false;
         boolean laneChanged = false;
-        float ny = 0.5f;
-
-        if (bestWin >= SENS_CLUSTER[sIdx]) {
-            int xMin = Math.max(0, bestCol - 5);
-            int xMax = Math.min(W - 1, bestCol + 5);
-            int sumX = 0, sumY = 0, bandCount = 0;
-            int topCount = 0, botCount = 0;
-
-            for (int y = 0; y < H; y++) {
-                int off = y * W;
-                for (int x = xMin; x <= xMax; x++) {
-                    if (activeMask[off + x]) {
-                        sumX += x;
-                        sumY += y;
-                        bandCount++;
-                        if (y < 11) topCount++;
-                        if (y >= 25) botCount++;
-                    }
-                }
+        if (bestLaneVal >= zoneMin) {
+            if (bestLane == candidateLane) {
+                candidateStreak++;
+            } else {
+                candidateLane = bestLane;
+                candidateStreak = 1;
             }
-
-            if (bandCount >= SENS_CLUSTER[sIdx]) {
-                float nx = (sumX / (float) bandCount) / W;
-                ny = (sumY / (float) bandCount) / H;
-
-                float vx = hasTrackPrev ? (nx - prevNx) : 0f;
-                float vy = hasTrackPrev ? (ny - prevNy) : 0f;
-                prevNx = nx;
-                prevNy = ny;
-                hasTrackPrev = true;
-
-                smoothX = smoothX * 0.22f + nx * 0.78f;
-                trackActive = true;
-
-                int desiredLane = trackedLane;
-                if (nx < 0.37f || (trackedLane == 1 && vx < -0.045f && nx < 0.45f)) {
-                    desiredLane = 0;
-                } else if (nx > 0.63f || (trackedLane == 1 && vx > 0.045f && nx > 0.55f)) {
-                    desiredLane = 2;
-                } else if (trackedLane == 0 && nx > 0.47f) {
-                    desiredLane = 1;
-                } else if (trackedLane == 2 && nx < 0.53f) {
-                    desiredLane = 1;
-                }
-
-                if (desiredLane != trackedLane && (now - lastStepMs) > 260L) {
-                    if (Math.abs(desiredLane - trackedLane) > 1) {
-                        trackedLane += (desiredLane > trackedLane) ? 1 : -1;
-                    } else {
-                        trackedLane = desiredLane;
-                    }
-                    lastStepMs = now;
-                    laneChanged = true;
-                }
-
-                boolean isJump = (topCount >= SENS_JUMP[sIdx]) || (ny < baseY - 0.11f) || (vy < -0.075f);
-                boolean isSlide = ((botCount >= SENS_SLIDE[sIdx]) && topCount < 4) || (ny > baseY + 0.12f) || (vy > 0.085f && topCount < 4);
-
-                if (isJump && (now - lastJumpMs) > 300L) {
-                    lastJumpMs = now;
-                    jumpTriggered = true;
-                    overlayView.showBadge("ZIPLA!", Color.argb(235, 14, 165, 233));
-                } else if (isSlide && (now - lastSlideMs) > 300L) {
-                    lastSlideMs = now;
-                    slideTriggered = true;
-                    overlayView.showBadge("EĞİL!", Color.argb(235, 217, 119, 6));
-                } else {
-                    baseY = baseY * 0.95f + ny * 0.05f;
-                }
+            if (candidateStreak >= 2 && bestLane != trackedLane) {
+                trackedLane = bestLane;
+                laneChanged = true;
             }
         } else {
-            hasTrackPrev = false;
+            candidateStreak = 0;
         }
 
-        if (((overlayTick++) & 1) == 0 || jumpTriggered || slideTriggered || laneChanged) {
-            overlayView.updateFrame(activeMask, smoothX, ny, trackActive, trackedLane);
+        boolean jumpTriggered = false;
+        boolean slideTriggered = false;
+
+        if (!laneChanged && topSum >= (zoneMin * 2) && topSum > (midSum * 1.45f) && (now - lastJumpMs) > 550L) {
+            lastJumpMs = now;
+            jumpTriggered = true;
+            overlayView.showBadge("ZIPLA!", Color.argb(235, 14, 165, 233));
+        } else if (!laneChanged && botSum >= (zoneMin * 2) && botSum > (topSum * 1.5f) && (now - lastSlideMs) > 600L) {
+            lastSlideMs = now;
+            slideTriggered = true;
+            overlayView.showBadge("EĞİL!", Color.argb(235, 217, 119, 6));
         }
 
-        boolean stateChanged = laneChanged || jumpTriggered || slideTriggered;
-        boolean menuPulse = (totalActive > 110) && ((now - lastEmitMs) >= 120L);
-        if (stateChanged || menuPulse) {
+        int bestZone = 0;
+        for (int z = 1; z < 9; z++) {
+            if (zoneScore[z] > zoneScore[bestZone]) bestZone = z;
+        }
+
+        if (((overlayTick++) & 1) == 0 || laneChanged || jumpTriggered || slideTriggered) {
+            float zx = ((bestZone % 3) + 0.5f) / 3f;
+            float zy = ((bestZone / 3) + 0.5f) / 3f;
+            overlayView.updateFrame(activeMask, zx, zy, zoneScore[bestZone] >= zoneMin, trackedLane);
+        }
+
+        if (laneChanged || jumpTriggered || slideTriggered || (totalActive > 120 && trackedLane != lastEmittedLane)) {
             lastEmittedLane = trackedLane;
-            lastEmitMs = now;
-            listener.onMotionUpdate(trackedLane, smoothX, ny, jumpTriggered, slideTriggered, totalActive, currentFps);
+            float zx = ((bestZone % 3) + 0.5f) / 3f;
+            float zy = ((bestZone / 3) + 0.5f) / 3f;
+            listener.onMotionUpdate(trackedLane, zx, zy, jumpTriggered, slideTriggered, totalActive, currentFps);
         }
     }
 }
