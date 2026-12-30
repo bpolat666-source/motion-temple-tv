@@ -1,6 +1,6 @@
 workflows:
   godot-android-tv:
-    name: Godot 4.3 Android TV (OpenGL ES 3 / armeabi-v7a)
+    name: Godot 4.3 Android TV (TCL 55C715 Safe GLES3)
     max_build_duration: 60
     instance_type: linux_x2
     environment:
@@ -55,7 +55,7 @@ workflows:
           fi
           unzip -qo "$TPZ_FILE" -d /tmp/godot-templates
           cp -r /tmp/godot-templates/templates/* "$TEMPLATES_DIR"/
-      - name: Force OpenGL ES 3 (Disable Vulkan completely) & configure armeabi-v7a
+      - name: Configure TCL 55C715 GPU Safe Mode (GLES3 & Window)
         script: |
           set -euo pipefail
           python3 - <<'PY'
@@ -76,24 +76,32 @@ workflows:
                   return block.rstrip() + f"\n{key}={value}"
               return pattern.sub(repl, src, count=1)
 
+          # Force GLES3 Compatibility and strip Vulkan dependencies
           text = set_ini_key(text, "rendering", "renderer/rendering_method", '"gl_compatibility"')
           text = set_ini_key(text, "rendering", "renderer/rendering_method.mobile", '"gl_compatibility"')
           text = set_ini_key(text, "rendering", "rendering_device/driver", '"opengl3"')
           text = set_ini_key(text, "rendering", "rendering_device/driver.android", '"opengl3"')
           text = set_ini_key(text, "rendering", "gl_compatibility/driver", '"opengl3"')
           text = set_ini_key(text, "rendering", "gl_compatibility/driver.android", '"opengl3"')
+          text = set_ini_key(text, "rendering", "quality/driver/driver_name", '"GLES3"')
+
+          # Disable post-processing and filters that crash Mali EGL on Android 11
           text = set_ini_key(text, "rendering", "anti_aliasing/quality/msaa_2d", "0")
           text = set_ini_key(text, "rendering", "anti_aliasing/quality/msaa_3d", "0")
           text = set_ini_key(text, "rendering", "anti_aliasing/quality/screen_space_aa", "0")
           text = set_ini_key(text, "rendering", "viewport/hdr_2d", "false")
           text = set_ini_key(text, "rendering", "viewport/transparent_background", "false")
           text = set_ini_key(text, "rendering", "textures/vram_compression/import_etc2_astc", "true")
+
+          # TV Display & Window compatibility
+          text = set_ini_key(text, "display", "window/size/borderless", "false")
           text = set_ini_key(text, "display", "window/size/transparent", "false")
           text = set_ini_key(text, "display", "window/per_pixel_transparency/allowed", "false")
+          text = set_ini_key(text, "display", "window/stretch/mode", '"canvas_items"')
+          text = set_ini_key(text, "display", "window/stretch/aspect", '"keep"')
+
           proj.write_text(text, encoding="utf-8")
           PY
-          echo "=== project.godot rendering section ==="
-          grep -A 20 "^\[rendering\]" project.godot || true
 
           CONFIG_DIR="$HOME/.config/godot"
           mkdir -p "$CONFIG_DIR"
@@ -125,7 +133,7 @@ workflows:
                   cfg = cfg.replace("[preset.0.options]", f"[preset.0.options]\n{k}={v}", 1)
           cfg_path.write_text(cfg, encoding="utf-8")
           PY
-      - name: Import resources & export Android APK (OpenGL ES 3 enforced)
+      - name: Import resources & export Android APK (TV Safe Mode)
         script: |
           set -euo pipefail
           mkdir -p "$(dirname "$APK_OUTPUT")"
