@@ -39,7 +39,6 @@ jobs:
           if [ -f "motion-temple-tv-godot.zip" ]; then
             echo "motion-temple-tv-godot.zip bulundu, aciliyor..."
             unzip -q -o "motion-temple-tv-godot.zip" -x ".github/*"
-            # Derleme ortami temiz kalsin diye sadece runner kopyasindan kaldirilir (repodan silinmez)
             rm -f "motion-temple-tv-godot.zip"
           elif [ ! -f "project.godot" ]; then
             echo "HATA: Ne motion-temple-tv-godot.zip ne de project.godot bulundu!"
@@ -271,15 +270,44 @@ jobs:
           if os.path.isfile("project.godot"):
               with open("project.godot", "r", encoding="utf-8") as f:
                   txt = f.read()
-              new_txt = re.sub(
+
+              txt = re.sub(
                   r'(config/features=PackedStringArray\()"[0-9]+\.[0-9]+"',
                   rf'\1"{ver}"',
                   txt,
               )
-              if new_txt != txt:
-                  with open("project.godot", "w", encoding="utf-8") as f:
-                      f.write(new_txt)
-                  print(f"project.godot guncellendi -> {ver}")
+
+              def set_ini_key(src, section, key, value):
+                  hdr = f"[{section}]"
+                  if hdr not in src:
+                      return src.rstrip() + f"\n\n{hdr}\n{key}={value}\n"
+                  pat = re.compile(rf"(\[{re.escape(section)}\][\s\S]*?)(?=\n\[|$)")
+                  def repl(m):
+                      block = m.group(1)
+                      kr = re.compile(rf"^{re.escape(key)}=.*$", re.M)
+                      if kr.search(block):
+                          return kr.sub(f"{key}={value}", block)
+                      return block.rstrip() + f"\n{key}={value}"
+                  return pat.sub(repl, src, count=1)
+
+              # TCL 55C715 (Android 11 / Mali GPU) icin Vulkan kapat, OpenGL ES 3.0 (gl_compatibility) zorla
+              txt = set_ini_key(txt, "rendering", "renderer/rendering_method", '"gl_compatibility"')
+              txt = set_ini_key(txt, "rendering", "renderer/rendering_method.mobile", '"gl_compatibility"')
+              txt = set_ini_key(txt, "rendering", "rendering_device/driver", '"opengl3"')
+              txt = set_ini_key(txt, "rendering", "rendering_device/driver.android", '"opengl3"')
+              txt = set_ini_key(txt, "rendering", "gl_compatibility/driver", '"opengl3"')
+              txt = set_ini_key(txt, "rendering", "gl_compatibility/driver.android", '"opengl3"')
+              txt = set_ini_key(txt, "rendering", "anti_aliasing/quality/msaa_2d", "0")
+              txt = set_ini_key(txt, "rendering", "anti_aliasing/quality/msaa_3d", "0")
+              txt = set_ini_key(txt, "rendering", "anti_aliasing/quality/screen_space_aa", "0")
+              txt = set_ini_key(txt, "rendering", "viewport/hdr_2d", "false")
+              txt = set_ini_key(txt, "rendering", "viewport/transparent_background", "false")
+              txt = set_ini_key(txt, "display", "window/size/transparent", "false")
+              txt = set_ini_key(txt, "display", "window/per_pixel_transparency/allowed", "false")
+
+              with open("project.godot", "w", encoding="utf-8") as f:
+                  f.write(txt)
+              print(f"project.godot guncellendi -> {ver} (TCL 55C715 OpenGL ES 3.0 zorlandi)")
 
           preset_path = "export_presets.cfg"
           with open(preset_path, "r", encoding="utf-8") as f:
@@ -327,6 +355,8 @@ jobs:
               "gradle_build/use_gradle_build": "true" if use_gradle else "false",
               "gradle_build/export_format": "0",
               "permissions/camera": "true",
+              "architectures/armeabi-v7a": "true",
+              "architectures/arm64-v8a": "false",
           })
           with open(preset_path, "w", encoding="utf-8") as f:
               f.write("\n".join(lines) + "\n")
@@ -420,7 +450,7 @@ jobs:
               prepare_gradle_template "$ver" >> "${log_base}.setup.log" 2>&1 || return 1
             fi
 
-            godot --headless --import --quit > "${log_base}.import.log" 2>&1 || true
+            godot --headless --rendering-driver opengl3 --rendering-method gl_compatibility --import --quit > "${log_base}.import.log" 2>&1 || true
             if [ -f ".godot/extension_list.cfg" ]; then
               cp .godot/extension_list.cfg "${log_base}.extensions.cfg"
             fi
@@ -432,7 +462,7 @@ jobs:
               fi
             fi
 
-            godot --headless --export-debug "Android TV" build/MotionTempleTV.apk > "${log_base}.export.log" 2>&1
+            godot --headless --rendering-driver opengl3 --rendering-method gl_compatibility --export-debug "Android TV" build/MotionTempleTV.apk > "${log_base}.export.log" 2>&1
             local rc=$?
             if [ "$rc" -ne 0 ] || [ ! -s "build/MotionTempleTV.apk" ]; then
               echo "Export basarisiz (cikis kodu: ${rc})"
