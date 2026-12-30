@@ -74,11 +74,7 @@ public class NativeCameraTracker {
     private float prevNy = 0.5f;
     private boolean hasTrackPrev = false;
 
-    // 1 adım = 1 şerit (delta / referans) durumu
-    private float anchorX = 0.5f;
-    private boolean hasAnchor = false;
     private long lastStepMs = 0L;
-
     private long lastJumpMs = 0L;
     private long lastSlideMs = 0L;
     private int lastEmittedLane = -1;
@@ -107,8 +103,6 @@ public class NativeCameraTracker {
     public void setExternalLane(int lane) {
         this.trackedLane = Math.max(0, Math.min(2, lane));
         this.lastEmittedLane = this.trackedLane;
-        this.anchorX = this.smoothX;
-        this.hasAnchor = true;
         overlayView.setLane(this.trackedLane);
     }
 
@@ -118,7 +112,6 @@ public class NativeCameraTracker {
         receivedAnyFrame = false;
         hasPrev = false;
         hasTrackPrev = false;
-        hasAnchor = false;
         lastStepMs = 0L;
         lastEmittedLane = -1;
         frameCounter = 0;
@@ -453,6 +446,7 @@ public class NativeCameraTracker {
         boolean trackActive = false;
         boolean jumpTriggered = false;
         boolean slideTriggered = false;
+        boolean laneChanged = false;
         float ny = 0.5f;
 
         if (bestWin >= SENS_CLUSTER[sIdx]) {
@@ -478,6 +472,7 @@ public class NativeCameraTracker {
                 float nx = (sumX / (float) bandCount) / W;
                 ny = (sumY / (float) bandCount) / H;
 
+                float vx = hasTrackPrev ? (nx - prevNx) : 0f;
                 float vy = hasTrackPrev ? (ny - prevNy) : 0f;
                 prevNx = nx;
                 prevNy = ny;
@@ -486,29 +481,26 @@ public class NativeCameraTracker {
                 smoothX = smoothX * 0.22f + nx * 0.78f;
                 trackActive = true;
 
-                if (!hasAnchor) {
-                    anchorX = smoothX;
-                    hasAnchor = true;
+                int desiredLane = trackedLane;
+                if (nx < 0.37f || (trackedLane == 1 && vx < -0.045f && nx < 0.45f)) {
+                    desiredLane = 0;
+                } else if (nx > 0.63f || (trackedLane == 1 && vx > 0.045f && nx > 0.55f)) {
+                    desiredLane = 2;
+                } else if (trackedLane == 0 && nx > 0.47f) {
+                    desiredLane = 1;
+                } else if (trackedLane == 2 && nx < 0.53f) {
+                    desiredLane = 1;
                 }
 
-                float stepDelta = smoothX - anchorX;
-                float stepThreshold = (sIdx == 3) ? 0.085f : (sIdx == 2) ? 0.105f : 0.13f;
-                int lane = trackedLane;
-
-                if ((now - lastStepMs) > 380L) {
-                    if (stepDelta > stepThreshold && lane < 2) {
-                        lane++;
-                        anchorX = smoothX;
-                        lastStepMs = now;
-                    } else if (stepDelta < -stepThreshold && lane > 0) {
-                        lane--;
-                        anchorX = smoothX;
-                        lastStepMs = now;
+                if (desiredLane != trackedLane && (now - lastStepMs) > 260L) {
+                    if (Math.abs(desiredLane - trackedLane) > 1) {
+                        trackedLane += (desiredLane > trackedLane) ? 1 : -1;
                     } else {
-                        anchorX = anchorX * 0.94f + smoothX * 0.06f;
+                        trackedLane = desiredLane;
                     }
+                    lastStepMs = now;
+                    laneChanged = true;
                 }
-                trackedLane = lane;
 
                 boolean isJump = (topCount >= SENS_JUMP[sIdx]) || (ny < baseY - 0.11f) || (vy < -0.075f);
                 boolean isSlide = ((botCount >= SENS_SLIDE[sIdx]) && topCount < 4) || (ny > baseY + 0.12f) || (vy > 0.085f && topCount < 4);
@@ -529,11 +521,11 @@ public class NativeCameraTracker {
             hasTrackPrev = false;
         }
 
-        if (((overlayTick++) & 1) == 0 || jumpTriggered || slideTriggered || trackedLane != lastEmittedLane) {
+        if (((overlayTick++) & 1) == 0 || jumpTriggered || slideTriggered || laneChanged) {
             overlayView.updateFrame(activeMask, smoothX, ny, trackActive, trackedLane);
         }
 
-        boolean stateChanged = (trackedLane != lastEmittedLane) || jumpTriggered || slideTriggered;
+        boolean stateChanged = laneChanged || jumpTriggered || slideTriggered;
         boolean menuPulse = (totalActive > 110) && ((now - lastEmitMs) >= 120L);
         if (stateChanged || menuPulse) {
             lastEmittedLane = trackedLane;
