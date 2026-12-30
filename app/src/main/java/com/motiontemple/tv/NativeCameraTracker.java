@@ -4,428 +4,318 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
+import android.graphics.PointF;
 import android.graphics.SurfaceTexture;
-import android.hardware.camera2.CameraAccessException;
-import android.hardware.camera2.CameraCaptureSession;
-import android.hardware.camera2.CameraCharacteristics;
-import android.hardware.camera2.CameraDevice;
-import android.hardware.camera2.CameraManager;
-import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.*;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
-import android.util.Range;
+import android.util.Log;
 import android.util.Size;
 import android.view.Surface;
 import android.view.TextureView;
 
-import java.nio.ByteBuffer;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.pose.Pose;
+import com.google.mlkit.vision.pose.PoseDetection;
+import com.google.mlkit.vision.pose.PoseDetector;
+import com.google.mlkit.vision.pose.PoseLandmark;
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions;
+
 import java.util.Arrays;
+import java.util.concurrent.Executor;
 
 public class NativeCameraTracker {
     public interface Listener {
         void onMotionUpdate(int lane, float x, float y, boolean jump, boolean slide, int activePixels, int fps);
-        void onStatusChanged(String statusText, int level); // 0=ok, 1=warn, 2=err
+        void onStatusChanged(String statusText, int level); // 0=ok, 1=uyari, 2=hata
         void onFallbackRequired(String reason);
     }
 
-    private static final int W = CameraOverlayView.GRID_W; // 48
-    private static final int H = CameraOverlayView.GRID_H; // 36
-
-    private static final int[] DIFF_THRESH = {26, 20, 15, 11};
-    private static final int[] ZONE_MIN = {14, 10, 7, 5};
-    private static final String[] SENS_NAMES = {"DÜŞÜK", "ORTA", "YÜKSEK", "ULTRA"};
+    // Tam sag/sol icin gereken kayma (omuz genisligi cinsinden). Kucuk = hassas
+    private static final float[] RANGE = {1.6f, 1.2f, 0.9f, 0.65f};
+    private static final float JUMP = 0.30f;   // omuz genisligi kadar yukari
+    private static final float SQUAT = -0.55f; // asagi
+    private static final int CALIB_FRAMES = 20;
 
     private final Context context;
     private final TextureView textureView;
-    private final CameraOverlayView overlayView;
+    private final CameraOverlayView overlay;
     private final Listener listener;
+    private final HandlerThread thread = new HandlerThread("PoseTracker");
+    private final Handler bg;
+    private final Executor bgExec;
+    private final PoseDetector detector = PoseDetection.getClient(
+            new PoseDetectorOptions.Builder().setDetectorMode(PoseDetectorOptions.STREAM_MODE).build());
 
-    private HandlerThread bgThread;
-    private Handler bgHandler;
-    private CameraDevice cameraDevice;
-    private CameraCaptureSession captureSession;
-    private ImageReader imageReader;
+    private CameraDevice camera;
+    private CameraCaptureSession session;
+    private ImageReader imageReader, busyReader;
     private Surface previewSurface;
-    private Range<Integer> bestFpsRange;
+    private int rotation = 0;
 
-    private volatile boolean running = false;
-    private volatile boolean receivedAnyFrame = false;
-    private volatile int sensIdx = 1;
-    private volatile boolean mirror = true;
-    private volatile int trackedLane = 1;
+    private volatile boolean running = false, mirror = true, recalibrate = true;
+    private volatile int sensIdx = 1, gen = 0;
 
-    private final int[] prevGray = new int[W * H];
-    private final boolean[] activeMask = new boolean[W * H];
-    private final int[] zoneScore = new int[9];
-    private boolean hasPrev = false;
+    private final OneEuro fx = new OneEuro(), fy = new OneEuro();
+    private int calibCount = 0, lane = 1, frames = 0, fps = 0;
+    private float x0, y0, s0, sumX, sumY, sumS, lastJoy;
+    private boolean calibrated, jumpArmed = true, squatArmed = true;
+    private long lastSeen, fpsStart, lastFrame;
 
-    private int candidateLane = 1;
-    private int candidateStreak = 0;
-    private long lastJumpMs = 0L;
-    private long lastSlideMs = 0L;
-    private int lastEmittedLane = -1;
-    private int overlayTick = 0;
-
-    private int frameCounter = 0;
-    private int currentFps = 0;
-    private long fpsWindowStart = 0L;
-
-    public NativeCameraTracker(Context context, TextureView textureView, CameraOverlayView overlayView, Listener listener) {
+    public NativeCameraTracker(Context context, TextureView textureView, CameraOverlayView overlay, Listener listener) {
         this.context = context;
         this.textureView = textureView;
-        this.overlayView = overlayView;
+        this.overlay = overlay;
         this.listener = listener;
+        thread.start();
+        bg = new Handler(thread.getLooper());
+        bgExec = bg::post;
     }
 
-    public void setConfig(int newSensIdx, boolean newMirror) {
-        if (newSensIdx < 0) newSensIdx = 0;
-        if (newSensIdx >= SENS_NAMES.length) newSensIdx = SENS_NAMES.length - 1;
-        this.sensIdx = newSensIdx;
-        this.mirror = newMirror;
+    public void setConfig(int newSens, boolean newMirror) {
+        sensIdx = Math.max(0, Math.min(RANGE.length - 1, newSens));
+        if (mirror != newMirror) recalibrate = true;
+        mirror = newMirror;
         textureView.post(() -> textureView.setScaleX(mirror ? -1f : 1f));
     }
 
-    public void setExternalLane(int lane) {
-        this.trackedLane = Math.max(0, Math.min(2, lane));
-        this.candidateLane = this.trackedLane;
-        this.candidateStreak = 0;
-        this.lastEmittedLane = this.trackedLane;
-        overlayView.setLane(this.trackedLane);
-    }
+    public void recalibrate() { recalibrate = true; }
 
     public void start() {
         if (running) return;
         running = true;
-        receivedAnyFrame = false;
-        hasPrev = false;
-        candidateStreak = 0;
-        lastEmittedLane = -1;
-        frameCounter = 0;
-        fpsWindowStart = SystemClock.uptimeMillis();
-
-        bgThread = new HandlerThread("NativeCamTracker");
-        bgThread.start();
-        bgHandler = new Handler(bgThread.getLooper());
-
-        textureView.post(() -> textureView.setScaleX(mirror ? -1f : 1f));
-
+        recalibrate = true;
+        final int g = ++gen;
+        textureView.setScaleX(mirror ? -1f : 1f);
         if (textureView.isAvailable()) {
-            openCameraInternal(textureView.getSurfaceTexture());
-        } else {
-            textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-                @Override
-                public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-                    if (running) openCameraInternal(surface);
-                }
-
-                @Override
-                public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {}
-
-                @Override
-                public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
-                    return true;
-                }
-
-                @Override
-                public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
-            });
+            bg.post(() -> open(g, textureView.getSurfaceTexture()));
         }
-
-        bgHandler.postDelayed(() -> {
-            if (running && !receivedAnyFrame) {
-                triggerFallback("Native kamera kare zaman aşımı");
+        textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) {
+                if (running) { final int now = gen; bg.post(() -> open(now, s)); }
             }
-        }, 4500L);
+            public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) {}
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { return true; }
+            public void onSurfaceTextureUpdated(SurfaceTexture s) {}
+        });
     }
 
     public void stop() {
         running = false;
-        if (bgHandler != null) bgHandler.removeCallbacksAndMessages(null);
-        try { if (captureSession != null) { captureSession.close(); captureSession = null; } } catch (Throwable ignored) {}
-        try { if (cameraDevice != null) { cameraDevice.close(); cameraDevice = null; } } catch (Throwable ignored) {}
-        try { if (imageReader != null) { imageReader.close(); imageReader = null; } } catch (Throwable ignored) {}
-        try { if (previewSurface != null) { previewSurface.release(); previewSurface = null; } } catch (Throwable ignored) {}
-        if (bgThread != null) { bgThread.quitSafely(); bgThread = null; bgHandler = null; }
+        gen++;
+        bg.post(this::closeCamera);
     }
 
-    private void triggerFallback(String reason) {
+    public void release() {
+        stop();
+        bg.post(() -> { detector.close(); thread.quitSafely(); });
+    }
+
+    private void closeCamera() {
+        if (session != null) { session.close(); session = null; }
+        if (camera != null) { camera.close(); camera = null; }
+        if (imageReader != null && imageReader != busyReader) imageReader.close();
+        imageReader = null;
+        if (previewSurface != null) { previewSurface.release(); previewSurface = null; }
+    }
+
+    private void fail(String reason) {
         if (!running) return;
         stop();
         listener.onFallbackRequired(reason);
     }
 
     @SuppressLint("MissingPermission")
-    private void openCameraInternal(final SurfaceTexture surfaceTexture) {
-        if (!running || bgHandler == null) return;
-        bgHandler.post(() -> {
-            try {
-                CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-                if (manager == null) { triggerFallback("CameraManager yok"); return; }
-                String[] ids = manager.getCameraIdList();
-                if (ids == null || ids.length == 0) { triggerFallback("Kamera bulunamadı"); return; }
-
-                String selectedId = pickCameraId(manager, ids);
-                CameraCharacteristics chars = manager.getCameraCharacteristics(selectedId);
-                StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                if (map == null) { triggerFallback("Kamera akış haritası yok"); return; }
-
-                bestFpsRange = chooseBestFpsRange(chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES));
-                Size yuvSize = chooseBestSize(map.getOutputSizes(ImageFormat.YUV_420_888));
-                Size prevSize = chooseBestSize(map.getOutputSizes(SurfaceTexture.class));
-
-                surfaceTexture.setDefaultBufferSize(prevSize.getWidth(), prevSize.getHeight());
-                previewSurface = new Surface(surfaceTexture);
-
-                imageReader = ImageReader.newInstance(yuvSize.getWidth(), yuvSize.getHeight(), ImageFormat.YUV_420_888, 2);
-                imageReader.setOnImageAvailableListener(reader -> {
-                    Image img = null;
-                    try {
-                        img = reader.acquireLatestImage();
-                        if (img != null && running) processYuvImage(img);
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (img != null) img.close();
-                    }
-                }, bgHandler);
-
-                listener.onStatusChanged("NATIVE KAMERA AÇILIYOR...", 1);
-
-                manager.openCamera(selectedId, new CameraDevice.StateCallback() {
-                    @Override
-                    public void onOpened(CameraDevice camera) {
-                        if (!running) { camera.close(); return; }
-                        cameraDevice = camera;
-                        createCaptureSession();
-                    }
-
-                    @Override
-                    public void onDisconnected(CameraDevice camera) {
-                        camera.close();
-                        triggerFallback("Kamera bağlantısı kesildi");
-                    }
-
-                    @Override
-                    public void onError(CameraDevice camera, int error) {
-                        camera.close();
-                        triggerFallback("Camera2 hata kodu: " + error);
-                    }
-                }, bgHandler);
-            } catch (CameraAccessException | RuntimeException e) {
-                triggerFallback("Camera2 hatası: " + e.getMessage());
-            }
-        });
-    }
-
-    private void createCaptureSession() {
-        if (!running || cameraDevice == null || previewSurface == null || imageReader == null) return;
+    private void open(int g, SurfaceTexture texture) {
+        if (g != gen || camera != null || texture == null) return;
         try {
-            final CaptureRequest.Builder reqBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            reqBuilder.addTarget(previewSurface);
-            reqBuilder.addTarget(imageReader.getSurface());
-            reqBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-            if (bestFpsRange != null) {
-                try { reqBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestFpsRange); } catch (Throwable ignored) {}
+            CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+            String[] ids = manager.getCameraIdList();
+            if (ids.length == 0) { fail("Kamera bulunamadı"); return; }
+            String id = ids[0];
+            for (String c : ids) {
+                Integer f = manager.getCameraCharacteristics(c).get(CameraCharacteristics.LENS_FACING);
+                if (f != null && f != CameraCharacteristics.LENS_FACING_BACK) { id = c; break; }
             }
+            CameraCharacteristics chars = manager.getCameraCharacteristics(id);
+            Integer orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            rotation = orientation == null ? 0 : orientation;
+            StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            Size size = chooseSize(map.getOutputSizes(ImageFormat.YUV_420_888));
+            texture.setDefaultBufferSize(size.getWidth(), size.getHeight());
+            previewSurface = new Surface(texture);
 
-            cameraDevice.createCaptureSession(
-                    Arrays.asList(previewSurface, imageReader.getSurface()),
+            imageReader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 2);
+            imageReader.setOnImageAvailableListener(this::onImage, bg);
+            lastFrame = 0;
+
+            manager.openCamera(id, new CameraDevice.StateCallback() {
+                public void onOpened(CameraDevice c) {
+                    if (g != gen) { c.close(); return; }
+                    camera = c;
+                    startSession(g);
+                }
+                public void onDisconnected(CameraDevice c) { c.close(); fail("Kamera bağlantısı kesildi"); }
+                public void onError(CameraDevice c, int e) { c.close(); fail("Kamera hata kodu " + e); }
+            }, bg);
+
+            bg.postDelayed(() -> { if (g == gen && lastFrame == 0) fail("Kameradan görüntü gelmiyor"); }, 5000);
+        } catch (Exception e) {
+            fail("Kamera açılamadı: " + e.getMessage());
+        }
+    }
+
+    private void startSession(int g) {
+        try {
+            final CaptureRequest.Builder req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            req.addTarget(previewSurface);
+            req.addTarget(imageReader.getSurface());
+            camera.createCaptureSession(Arrays.asList(previewSurface, imageReader.getSurface()),
                     new CameraCaptureSession.StateCallback() {
-                        @Override
-                        public void onConfigured(CameraCaptureSession session) {
-                            if (!running || cameraDevice == null) return;
-                            captureSession = session;
-                            try {
-                                captureSession.setRepeatingRequest(reqBuilder.build(), null, bgHandler);
-                                listener.onStatusChanged("9 BÖLGE AKTİF", 0);
-                            } catch (CameraAccessException | RuntimeException e) {
-                                triggerFallback("Önizleme başlatılamadı");
-                            }
+                        public void onConfigured(CameraCaptureSession s) {
+                            if (g != gen) return;
+                            session = s;
+                            try { s.setRepeatingRequest(req.build(), null, bg); }
+                            catch (Exception e) { fail("Önizleme başlatılamadı"); }
                         }
-
-                        @Override
-                        public void onConfigureFailed(CameraCaptureSession session) {
-                            triggerFallback("Kamera oturumu başarısız");
-                        }
-                    },
-                    bgHandler
-            );
-        } catch (CameraAccessException | RuntimeException e) {
-            triggerFallback("CaptureSession hatası");
+                        public void onConfigureFailed(CameraCaptureSession s) { fail("Kamera oturumu başarısız"); }
+                    }, bg);
+        } catch (Exception e) {
+            fail("Kamera oturumu hatası");
         }
     }
 
-    private String pickCameraId(CameraManager manager, String[] ids) throws CameraAccessException {
-        String front = null;
-        for (String id : ids) {
-            Integer facing = manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING);
-            if (facing != null) {
-                if (facing == CameraCharacteristics.LENS_FACING_EXTERNAL) return id;
-                if (facing == CameraCharacteristics.LENS_FACING_FRONT) front = id;
-            }
-        }
-        return front != null ? front : ids[0];
-    }
-
-    private Range<Integer> chooseBestFpsRange(Range<Integer>[] ranges) {
-        if (ranges == null || ranges.length == 0) return null;
-        Range<Integer> best = null;
-        int bestScore = -1;
-        for (Range<Integer> r : ranges) {
-            int hi = r.getUpper();
-            int lo = r.getLower();
-            if (hi > 60) continue;
-            int score = hi * 100 + lo;
-            if (score > bestScore) { bestScore = score; best = r; }
-        }
-        return best;
-    }
-
-    private Size chooseBestSize(Size[] sizes) {
-        if (sizes == null || sizes.length == 0) return new Size(320, 240);
+    private Size chooseSize(Size[] sizes) {
         Size best = sizes[0];
         int bestScore = Integer.MAX_VALUE;
         for (Size s : sizes) {
-            int w = s.getWidth(), h = s.getHeight();
-            if (w < 160 || h < 120) continue;
-            int score = Math.abs(w - 320) + Math.abs(h - 240) + (w > 640 ? 2000 : 0);
+            int score = Math.abs(s.getWidth() - 640) + Math.abs(s.getHeight() - 480);
             if (score < bestScore) { bestScore = score; best = s; }
         }
         return best;
     }
 
-    private void processYuvImage(Image img) {
-        receivedAnyFrame = true;
+    // Algilama mesgulse kare atilir, boylece gecikme birikmez
+    private void onImage(ImageReader reader) {
+        if (reader != imageReader) return;
+        Image img = reader.acquireLatestImage();
+        if (img == null) return;
+        lastFrame = SystemClock.uptimeMillis();
+        if (busyReader != null) { img.close(); return; }
+        busyReader = reader;
+        final int g = gen;
+        final boolean sideways = rotation % 180 != 0;
+        final float w = sideways ? img.getHeight() : img.getWidth();
+        final float h = sideways ? img.getWidth() : img.getHeight();
+        detector.process(InputImage.fromMediaImage(img, rotation))
+                .addOnSuccessListener(bgExec, pose -> { if (g == gen) onPose(pose, w, h); })
+                .addOnFailureListener(bgExec, e -> Log.e("PoseTracker", "Algilama hatasi", e))
+                .addOnCompleteListener(bgExec, t -> {
+                    img.close();
+                    busyReader = null;
+                    if (reader != imageReader) reader.close();
+                });
+    }
+
+    private void onPose(Pose pose, float w, float h) {
         long now = SystemClock.uptimeMillis();
-
-        frameCounter++;
-        long elapsed = now - fpsWindowStart;
-        if (elapsed >= 1000L) {
-            currentFps = Math.round((frameCounter * 1000f) / elapsed);
-            frameCounter = 0;
-            fpsWindowStart = now;
-            listener.onStatusChanged(currentFps + " FPS | 9-BÖLGE | " + SENS_NAMES[sensIdx], currentFps < 12 ? 1 : 0);
+        frames++;
+        if (now - fpsStart >= 1000) {
+            fps = Math.round(frames * 1000f / (now - fpsStart));
+            frames = 0;
+            fpsStart = now;
+            listener.onStatusChanged(fps + " FPS | " + (calibrated ? "HAZIR" : "AYARLANIYOR"), calibrated ? 0 : 1);
+        }
+        if (recalibrate) {
+            recalibrate = false;
+            calibrated = false;
+            calibCount = 0;
         }
 
-        Image.Plane yPlane = img.getPlanes()[0];
-        ByteBuffer yBuf = yPlane.getBuffer();
-        int imgW = img.getWidth(), imgH = img.getHeight();
-        int rowStride = yPlane.getRowStride(), pixelStride = yPlane.getPixelStride(), limit = yBuf.limit();
+        PoseLandmark l = pose.getPoseLandmark(PoseLandmark.LEFT_SHOULDER);
+        PoseLandmark r = pose.getPoseLandmark(PoseLandmark.RIGHT_SHOULDER);
+        if (l == null || r == null || l.getInFrameLikelihood() < 0.6f || r.getInFrameLikelihood() < 0.6f) {
+            if (now - lastSeen > 2000) recalibrate = true;
+            overlay.update(null, null, 0, lane, "Omuzların görünsün");
+            return;
+        }
+        lastSeen = now;
 
-        int sIdx = this.sensIdx;
-        int thresh = DIFF_THRESH[sIdx];
-        int zoneMin = ZONE_MIN[sIdx];
-        boolean doMirror = this.mirror;
+        PointF a = norm(l, w, h), b = norm(r, w, h);
+        float cx = fx.filter((a.x + b.x) / 2, now);
+        float cy = fy.filter((a.y + b.y) / 2, now);
+        float width = (float) Math.hypot(a.x - b.x, (a.y - b.y) * h / w);
+        if (width < 0.05f) return;
 
-        Arrays.fill(zoneScore, 0);
-        int totalActive = 0;
-
-        for (int gy = 0; gy < H; gy++) {
-            int rowZone = (gy < H / 3) ? 0 : ((gy < (H * 2) / 3) ? 3 : 6);
-            int srcY = (gy * imgH) / H;
-            int rowBase = srcY * rowStride;
-            int dstRow = gy * W;
-
-            for (int gx = 0; gx < W; gx++) {
-                int colZone = (gx < W / 3) ? 0 : ((gx < (W * 2) / 3) ? 1 : 2);
-                int sxGrid = doMirror ? (W - 1 - gx) : gx;
-                int srcX = (sxGrid * imgW) / W;
-                int idx = rowBase + srcX * pixelStride;
-                int lum = (idx >= 0 && idx < limit) ? (yBuf.get(idx) & 0xFF) : 0;
-
-                int pos = dstRow + gx;
-                int d = hasPrev ? Math.abs(lum - prevGray[pos]) : 0;
-                prevGray[pos] = lum;
-
-                boolean on = hasPrev && (d > thresh);
-                activeMask[pos] = on;
-                if (on) {
-                    zoneScore[rowZone + colZone]++;
-                    totalActive++;
-                }
+        if (!calibrated) {
+            if (calibCount > 0 && Math.hypot(cx - sumX / calibCount, cy - sumY / calibCount) > width * 0.25f) calibCount = 0;
+            if (calibCount == 0) sumX = sumY = sumS = 0;
+            sumX += cx; sumY += cy; sumS += width;
+            if (++calibCount >= CALIB_FRAMES) {
+                x0 = sumX / calibCount; y0 = sumY / calibCount; s0 = sumS / calibCount;
+                calibrated = true;
+                lane = 1;
+                lastJoy = 0;
+                listener.onMotionUpdate(1, 0.5f, cy, false, false, 999, fps);
             }
-        }
-
-        if (!hasPrev) {
-            hasPrev = true;
+            overlay.update(a, b, 0, 1, "Sabit dur: " + calibCount * 100 / CALIB_FRAMES + "%");
             return;
         }
 
-        int topSum = zoneScore[0] + zoneScore[1] + zoneScore[2];
-        int midSum = zoneScore[3] + zoneScore[4] + zoneScore[5];
-        int botSum = zoneScore[6] + zoneScore[7] + zoneScore[8];
+        float joy = Math.max(-1f, Math.min(1f, (cx - x0) / (s0 * RANGE[sensIdx])));
+        float up = (y0 - cy) * h / (s0 * w);
 
-        // Şerit: önce orta satır (3,4,5), boşsa alt satır (6,7,8)
-        int bestLane = trackedLane;
-        int bestLaneVal = 0;
-        if (midSum >= zoneMin) {
-            bestLane = 0;
-            bestLaneVal = zoneScore[3];
-            for (int c = 1; c < 3; c++) {
-                if (zoneScore[3 + c] > bestLaneVal) {
-                    bestLaneVal = zoneScore[3 + c];
-                    bestLane = c;
-                }
-            }
-        } else if (botSum >= zoneMin) {
-            bestLane = 0;
-            bestLaneVal = zoneScore[6];
-            for (int c = 1; c < 3; c++) {
-                if (zoneScore[6 + c] > bestLaneVal) {
-                    bestLaneVal = zoneScore[6 + c];
-                    bestLane = c;
-                }
-            }
+        int newLane = lane;
+        if (joy < -0.5f) newLane = 0;
+        else if (joy > 0.5f) newLane = 2;
+        else if (Math.abs(joy) < 0.3f) newLane = 1;
+
+        boolean jump = jumpArmed && up > JUMP;
+        boolean slide = squatArmed && up < SQUAT;
+        if (jump) { jumpArmed = false; overlay.showBadge("ZIPLA!", Color.rgb(14, 165, 233)); }
+        else if (up < 0.12f) jumpArmed = true;
+        if (slide) { squatArmed = false; overlay.showBadge("EĞİL!", Color.rgb(217, 119, 6)); }
+        else if (up > -0.25f) squatArmed = true;
+
+        // Dururken kameraya yaklasma/uzaklasmaya yavasca uy
+        if (Math.abs(up) < 0.15f) {
+            y0 += (cy - y0) * 0.01f;
+            s0 += (width - s0) * 0.01f;
         }
 
-        boolean laneChanged = false;
-        if (bestLaneVal >= zoneMin) {
-            if (bestLane == candidateLane) {
-                candidateStreak++;
-            } else {
-                candidateLane = bestLane;
-                candidateStreak = 1;
-            }
-            if (candidateStreak >= 2 && bestLane != trackedLane) {
-                trackedLane = bestLane;
-                laneChanged = true;
-            }
-        } else {
-            candidateStreak = 0;
+        if (newLane != lane || jump || slide || Math.abs(joy - lastJoy) > 0.05f) {
+            lane = newLane;
+            lastJoy = joy;
+            listener.onMotionUpdate(lane, (joy + 1) / 2, cy, jump, slide, 999, fps);
+        }
+        overlay.update(a, b, joy, lane, "");
+    }
+
+    private PointF norm(PoseLandmark p, float w, float h) {
+        float x = p.getPosition().x / w;
+        return new PointF(mirror ? 1 - x : x, p.getPosition().y / h);
+    }
+
+    // One Euro filtresi: dururken titremeyi keser, hizli harekette gecikmez
+    private static class OneEuro {
+        private float x, dx;
+        private long t;
+
+        float filter(float value, long now) {
+            if (t == 0 || now - t > 500) { x = value; dx = 0; t = now; return x; }
+            float dt = Math.max(1, now - t) / 1000f;
+            t = now;
+            dx += alpha(1f, dt) * ((value - x) / dt - dx);
+            x += alpha(1.5f + 5f * Math.abs(dx), dt) * (value - x);
+            return x;
         }
 
-        boolean jumpTriggered = false;
-        boolean slideTriggered = false;
-
-        if (!laneChanged && topSum >= (zoneMin * 2) && topSum > (midSum * 1.45f) && (now - lastJumpMs) > 550L) {
-            lastJumpMs = now;
-            jumpTriggered = true;
-            overlayView.showBadge("ZIPLA!", Color.argb(235, 14, 165, 233));
-        } else if (!laneChanged && botSum >= (zoneMin * 2) && botSum > (topSum * 1.5f) && (now - lastSlideMs) > 600L) {
-            lastSlideMs = now;
-            slideTriggered = true;
-            overlayView.showBadge("EĞİL!", Color.argb(235, 217, 119, 6));
-        }
-
-        int bestZone = 0;
-        for (int z = 1; z < 9; z++) {
-            if (zoneScore[z] > zoneScore[bestZone]) bestZone = z;
-        }
-
-        if (((overlayTick++) & 1) == 0 || laneChanged || jumpTriggered || slideTriggered) {
-            float zx = ((bestZone % 3) + 0.5f) / 3f;
-            float zy = ((bestZone / 3) + 0.5f) / 3f;
-            overlayView.updateFrame(activeMask, zx, zy, zoneScore[bestZone] >= zoneMin, trackedLane);
-        }
-
-        if (laneChanged || jumpTriggered || slideTriggered || (totalActive > 120 && trackedLane != lastEmittedLane)) {
-            lastEmittedLane = trackedLane;
-            float zx = ((bestZone % 3) + 0.5f) / 3f;
-            float zy = ((bestZone / 3) + 0.5f) / 3f;
-            listener.onMotionUpdate(trackedLane, zx, zy, jumpTriggered, slideTriggered, totalActive, currentFps);
+        private static float alpha(float cutoff, float dt) {
+            return 1f / (1f + 1f / (float) (2 * Math.PI * cutoff * dt));
         }
     }
 }
