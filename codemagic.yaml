@@ -1,16 +1,68 @@
 workflows:
-  android-apk-build:
-    name: Android APK Build
+  godot-android-tv:
+    name: Godot 4.3 Android TV (GLES3 + ARMv7)
+    instance_type: linux_x2
     max_build_duration: 60
     environment:
-      flutter: stable
       java: 17
+      vars:
+        GODOT_VERSION: "4.3-stable"
     scripts:
-      - name: Paketleri indir (pub get)
+      - name: Depo içindeki ZIP dosyasını aç
         script: |
-          flutter pub get
-      - name: Release APK derle
+          set -e
+          ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "ZIP bulundu: $ZIP_FILE"
+            mkdir -p project_src
+            unzip -o "$ZIP_FILE" -d project_src
+            # Eğer zip içinden project.godot bir alt klasörde çıkarsa onu bul
+            PROJ_DIR=$(dirname "$(find project_src -name "project.godot" | head -n 1)")
+          else
+            PROJ_DIR=$(dirname "$(find . -name "project.godot" | head -n 1)")
+          fi
+          echo "PROJ_DIR=$PROJ_DIR" >> $CM_ENV
+
+      - name: Godot 4.3 ve Export Template kur
         script: |
-          flutter build apk --release
+          set -e
+          mkdir -p /tmp/godot
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -O /tmp/godot/godot.zip
+          unzip -q /tmp/godot/godot.zip -d /tmp/godot/
+          mv /tmp/godot/Godot_v${GODOT_VERSION}_linux.x86_64 /usr/local/bin/godot
+          chmod +x /usr/local/bin/godot
+
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz" -O /tmp/godot/templates.tpz
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
+          unzip -q /tmp/godot/templates.tpz -d /tmp/godot/
+          mv /tmp/godot/templates/* "$HOME/.local/share/godot/export_templates/4.3.stable/"
+
+      - name: TCL TV için GLES3 ve 32-bit (armeabi-v7a) ayarlarını uygula
+        script: |
+          set -e
+          cd "$PROJ_DIR"
+
+          # project.godot içinde GLES3 Compatibility modunu zorla
+          if grep -q "renderer/rendering_method" project.godot; then
+            sed -i 's/renderer\/rendering_method=.*/renderer\/rendering_method="gl_compatibility"/g' project.godot
+            sed -i 's/renderer\/rendering_method\.mobile=.*/renderer\/rendering_method.mobile="gl_compatibility"/g' project.godot
+          else
+            printf '\n[rendering]\nrenderer/rendering_method="gl_compatibility"\nrenderer/rendering_method.mobile="gl_compatibility"\n' >> project.godot
+          fi
+
+          # export_presets.cfg varsa 32-bit ve kamera iznini güncelle
+          if [ -f "export_presets.cfg" ]; then
+            sed -i 's/architectures\/armeabi-v7a=false/architectures\/armeabi-v7a=true/g' export_presets.cfg
+            sed -i 's/architectures\/arm64-v8a=false/architectures\/arm64-v8a=true/g' export_presets.cfg
+            sed -i 's/permissions\/camera=false/permissions\/camera=true/g' export_presets.cfg
+          fi
+
+      - name: Android SDK ayarları ve APK derleme
+        script: |
+          set -e
+          cd "$PROJ_DIR"
+          mkdir -p "$CM_BUILD_DIR/build/android"
+          godot --headless --export-debug "Android" "$CM_BUILD_DIR/build/android/motion-temple-tv.apk"
+
     artifacts:
-      - build/app/outputs/flutter-apk/*.apk
+      - build/android/*.apk
