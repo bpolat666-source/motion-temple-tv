@@ -20,26 +20,25 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Find project.godot & Force Safe GLES3 Settings
+      - name: Unzip Project & Find project.godot
         run: |
+          if [ -f "motion-temple-tv-godot.zip" ]; then
+            echo "motion-temple-tv-godot.zip açılıyor..."
+            unzip -qo "motion-temple-tv-godot.zip" -d project_src
+          fi
+
           python3 - << 'EOF'
           import re, os, glob
 
           matches = glob.glob("**/project.godot", recursive=True)
           if not matches:
-              print("Depodaki mevcut dosyalar:")
-              for root, dirs, files in os.walk("."):
-                  if ".git" in root:
-                      continue
-                  for name in files:
-                      print(os.path.join(root, name))
-              raise FileNotFoundError("Depoda hiçbir klasörde project.godot bulunamadı!")
+              raise FileNotFoundError("Zip açıldıktan sonra bile project.godot bulunamadı!")
 
           path = matches[0]
           project_dir = os.path.dirname(path) or "."
           print(f"project.godot bulundu: {path}")
 
-          with open("GITHUB_ENV", "a") if False else open(os.environ["GITHUB_ENV"], "a") as env:
+          with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"PROJECT_DIR={project_dir}\n")
 
           with open(path, "r", encoding="utf-8") as f:
