@@ -1,0 +1,566 @@
+name: Build Android TV APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      godot_version:
+        description: "Godot surumu (auto: GDMP eklentisine gore sec)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "4.3"
+          - "4.4"
+      use_gradle_build:
+        description: "Gradle Custom Build (auto: gerekirse otomatik ac)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+
+jobs:
+  export-apk:
+    runs-on: ubuntu-latest
+    env:
+      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8"
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Proje ZIP dosyasini ac
+        run: |
+          set -euo pipefail
+          if [ -f "motion-temple-tv-godot.zip" ]; then
+            echo "motion-temple-tv-godot.zip bulundu, aciliyor..."
+            unzip -q -o "motion-temple-tv-godot.zip" -x ".github/*"
+            # Derleme ortami temiz kalsin diye sadece runner kopyasindan kaldirilir (repodan silinmez)
+            rm -f "motion-temple-tv-godot.zip"
+          elif [ ! -f "project.godot" ]; then
+            echo "HATA: Ne motion-temple-tv-godot.zip ne de project.godot bulundu!"
+            exit 1
+          fi
+          echo "=== Acilan proje dosyalari ==="
+          find . -maxdepth 3 -not -path './.git*' | sort
+          test -f "project.godot"
+          test -f "export_presets.cfg"
+          test -f "scenes/main.tscn"
+
+      - name: Java 17 (JDK) kur
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: MediaPipe Pose Landmarker Lite modelini indir
+        run: |
+          set -euo pipefail
+          mkdir -p assets/models build_logs
+          curl -fsSL -L -o assets/models/pose_landmarker_lite.task \
+            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+          MODEL_SIZE=$(stat -c%s assets/models/pose_landmarker_lite.task)
+          echo "Model boyutu: ${MODEL_SIZE} byte"
+          test "${MODEL_SIZE}" -gt 1000000
+
+      - name: GDMP indir ve surum/Gradle gereksinimini algila
+        id: detect
+        env:
+          INPUT_GODOT: ${{ github.event.inputs.godot_version }}
+          INPUT_GRADLE: ${{ github.event.inputs.use_gradle_build }}
+        run: |
+          set -euo pipefail
+          mkdir -p addons _gdmp_tmp build_logs
+
+          GDMP_JSON=$(curl -fsSL -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/j20001970/GDMP/releases/latest" || echo "{}")
+
+          GDMP_URL=$(echo "$GDMP_JSON" | python3 -c '
+          import json, sys, urllib.request
+
+          def pick_asset(release):
+              assets = release.get("assets", []) if isinstance(release, dict) else []
+              for check in (
+                  lambda n: n.endswith(".zip") and "android" in n,
+                  lambda n: n.endswith(".zip") and "gdmp" in n,
+                  lambda n: n.endswith(".zip"),
+              ):
+                  for a in assets:
+                      n = a.get("name", "").lower()
+                      if check(n):
+                          return a.get("browser_download_url", ""), release.get("tag_name", "?")
+              return "", ""
+
+          try:
+              raw = sys.stdin.read().strip()
+              data = json.loads(raw) if raw else {}
+          except Exception:
+              data = {}
+
+          url, tag = pick_asset(data)
+          if not url:
+              try:
+                  req = urllib.request.Request(
+                      "https://api.github.com/repos/j20001970/GDMP/releases?per_page=10",
+                      headers={"Accept": "application/vnd.github+json"},
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      releases = json.loads(r.read().decode("utf-8"))
+                  for rel in releases:
+                      url, tag = pick_asset(rel)
+                      if url:
+                          break
+              except Exception as e:
+                  print(f"Yedek surum aramasi basarisiz: {e}", file=sys.stderr)
+          if tag:
+              print(f"GDMP surumu: {tag}", file=sys.stderr)
+          print(url)
+          ')
+
+          if [ -n "$GDMP_URL" ]; then
+            echo "Indiriliyor: $GDMP_URL"
+            curl -fsSL -L -o _gdmp_tmp/gdmp.zip "$GDMP_URL"
+            unzip -q -o _gdmp_tmp/gdmp.zip -d _gdmp_tmp/extracted
+
+            ADDONS_DIR=$(find _gdmp_tmp/extracted -type d -name "addons" | head -n 1 || true)
+            if [ -n "$ADDONS_DIR" ]; then
+              cp -r "$ADDONS_DIR"/* addons/
+            else
+              EXT_FILE=$(find _gdmp_tmp/extracted -maxdepth 4 -name "*.gdextension" | head -n 1 || true)
+              if [ -n "$EXT_FILE" ]; then
+                EXT_DIR=$(dirname "$EXT_FILE")
+                mkdir -p addons/GDMP
+                cp -r "$EXT_DIR"/* addons/GDMP/
+              fi
+            fi
+          else
+            echo "::warning::GDMP paketi otomatik bulunamadi. Oyun yedek hareket takibiyle derlenecek."
+          fi
+          rm -rf _gdmp_tmp
+
+          echo "=== Bulunan GDMP kutuphaneleri ==="
+          find addons -maxdepth 6 \( -name "*.gdextension" -o -name "*.aar" -o -name "*.so" -o -name "build.gradle" \) | head -n 80 || true
+
+          python3 - <<'PYEOF'
+          import os, re, glob
+
+          in_godot = (os.environ.get("INPUT_GODOT") or "auto").strip()
+          in_gradle = (os.environ.get("INPUT_GRADLE") or "auto").strip()
+
+          rec_godot = "4.3"
+          min_versions = []
+          for p in glob.glob("addons/**/*.gdextension", recursive=True):
+              with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                  txt = f.read()
+              for maj, mn in re.findall(r'compatibility_minimum\s*=\s*"?(\d+)\.(\d+)', txt):
+                  min_versions.append((int(maj), int(mn)))
+                  if (int(maj), int(mn)) >= (4, 4):
+                      rec_godot = "4.4"
+              print(f"[GDExtension] {p} -> compatibility_minimum: {min_versions[-1] if min_versions else 'belirtilmemis'}")
+
+          aar_files = glob.glob("addons/**/*.aar", recursive=True)
+          gradle_files = glob.glob("addons/**/build.gradle*", recursive=True)
+          android_plugin_hint = False
+          for p in glob.glob("addons/**/*.gd", recursive=True):
+              with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                  txt = f.read()
+              if any(k in txt for k in ("_get_android_libraries", "_get_android_dependencies", "get_android_libraries")):
+                  android_plugin_hint = True
+                  print(f"[Android Eklentisi] Gradle gerektiren kanca bulundu: {p}")
+                  break
+
+          rec_gradle = "true" if (aar_files or gradle_files or android_plugin_hint) else "false"
+          if aar_files:
+              print(f"AAR dosyalari bulundu ({len(aar_files)}) -> Gradle oneriliyor.")
+          if gradle_files:
+              print(f"Gradle dosyalari bulundu ({len(gradle_files)}) -> Gradle oneriliyor.")
+
+          final_godot = rec_godot if in_godot == "auto" else in_godot
+          final_gradle = rec_gradle if in_gradle == "auto" else in_gradle
+
+          print(f"Secilen baslangic ayari -> Godot: {final_godot} (mod: {in_godot}) | Gradle: {final_gradle} (mod: {in_gradle})")
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"godot_ver={final_godot}\n")
+              out.write(f"use_gradle={final_gradle}\n")
+              out.write(f"godot_mode={in_godot}\n")
+              out.write(f"gradle_mode={in_gradle}\n")
+          PYEOF
+
+      - name: Debug Keystore olustur
+        run: |
+          set -euo pipefail
+          if [ ! -f "${GITHUB_WORKSPACE}/debug.keystore" ]; then
+            keytool -genkey -v -keystore "${GITHUB_WORKSPACE}/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Otomatik uyumluluk kontrollu APK derleme
+        id: build
+        env:
+          INIT_VER: ${{ steps.detect.outputs.godot_ver }}
+          INIT_GRADLE: ${{ steps.detect.outputs.use_gradle }}
+          GODOT_MODE: ${{ steps.detect.outputs.godot_mode }}
+          GRADLE_MODE: ${{ steps.detect.outputs.gradle_mode }}
+        run: |
+          set -uo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export JAVA_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
+          mkdir -p build build_logs ~/.config/godot
+
+          install_godot() {
+            local ver="$1"
+            local tpl_dir="$HOME/.local/share/godot/export_templates/${ver}.stable"
+            if [ -x "/usr/local/bin/godot-${ver}" ] && [ -f "${tpl_dir}/android_source.zip" ]; then
+              ln -sf "/usr/local/bin/godot-${ver}" /usr/local/bin/godot
+              return 0
+            fi
+
+            echo "Godot ${ver}-stable ve export sablonlari indiriliyor..."
+            rm -rf "$HOME/.local/share/godot/export_templates"/*
+            mkdir -p "$tpl_dir"
+
+            curl -fsSL -L -o /tmp/godot.zip \
+              "https://github.com/godotengine/godot/releases/download/${ver}-stable/Godot_v${ver}-stable_linux.x86_64.zip" || return 1
+            rm -rf /tmp/godot_bin
+            unzip -q /tmp/godot.zip -d /tmp/godot_bin || return 1
+            mv "/tmp/godot_bin/Godot_v${ver}-stable_linux.x86_64" "/usr/local/bin/godot-${ver}" || return 1
+            chmod +x "/usr/local/bin/godot-${ver}" || return 1
+            ln -sf "/usr/local/bin/godot-${ver}" /usr/local/bin/godot
+            rm -rf /tmp/godot.zip /tmp/godot_bin
+
+            curl -fsSL -L -o /tmp/templates.tpz \
+              "https://github.com/godotengine/godot/releases/download/${ver}-stable/Godot_v${ver}-stable_export_templates.tpz" || return 1
+            rm -rf /tmp/godot_tpl
+            unzip -q /tmp/templates.tpz -d /tmp/godot_tpl || return 1
+            mv /tmp/godot_tpl/templates/* "$tpl_dir/" || return 1
+            rm -rf /tmp/templates.tpz /tmp/godot_tpl
+            return 0
+          }
+
+          patch_project_files() {
+            local ver="$1"
+            local use_gradle="$2"
+            local mm
+            mm=$(echo "$ver" | cut -d. -f1-2)
+
+            cat <<EOF > "$HOME/.config/godot/editor_settings-${mm}.tres"
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_HOME}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/debug_keystore = "${GITHUB_WORKSPACE}/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+            TARGET_VER="$ver" TARGET_GRADLE="$use_gradle" python3 - <<'PYEOF' || return 1
+          import os, re
+
+          ver = os.environ["TARGET_VER"]
+          use_gradle = os.environ["TARGET_GRADLE"].lower() == "true"
+
+          if os.path.isfile("project.godot"):
+              with open("project.godot", "r", encoding="utf-8") as f:
+                  txt = f.read()
+              new_txt = re.sub(
+                  r'(config/features=PackedStringArray\()"[0-9]+\.[0-9]+"',
+                  rf'\1"{ver}"',
+                  txt,
+              )
+              if new_txt != txt:
+                  with open("project.godot", "w", encoding="utf-8") as f:
+                      f.write(new_txt)
+                  print(f"project.godot guncellendi -> {ver}")
+
+          preset_path = "export_presets.cfg"
+          with open(preset_path, "r", encoding="utf-8") as f:
+              lines = f.read().splitlines()
+
+          def upsert(lines_in, section, updates):
+              out = []
+              in_sec = False
+              found = False
+              seen = set()
+              for line in lines_in:
+                  s = line.strip()
+                  if s.startswith("[") and s.endswith("]"):
+                      if in_sec:
+                          for k, v in updates.items():
+                              if k not in seen:
+                                  out.append(f"{k}={v}")
+                      in_sec = (s == section)
+                      if in_sec:
+                          found = True
+                      out.append(line)
+                      continue
+                  if in_sec and "=" in line:
+                      k = line.split("=", 1)[0].strip()
+                      if k in updates:
+                          out.append(f"{k}={updates[k]}")
+                          seen.add(k)
+                          continue
+                  out.append(line)
+              if in_sec:
+                  for k, v in updates.items():
+                      if k not in seen:
+                          out.append(f"{k}={v}")
+              if not found:
+                  out.append(section)
+                  for k, v in updates.items():
+                      out.append(f"{k}={v}")
+              return out
+
+          lines = upsert(lines, "[preset.0]", {
+              "include_filter": '"*.task,*.tflite,*.json"',
+          })
+          lines = upsert(lines, "[preset.0.options]", {
+              "custom_template/use_custom_build": "false",
+              "gradle_build/use_gradle_build": "true" if use_gradle else "false",
+              "gradle_build/export_format": "0",
+              "permissions/camera": "true",
+          })
+          with open(preset_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          print(f"export_presets.cfg guncellendi (gradle_build/use_gradle_build={use_gradle})")
+          PYEOF
+          }
+
+          prepare_gradle_template() {
+            local ver="$1"
+            local src_zip="$HOME/.local/share/godot/export_templates/${ver}.stable/android_source.zip"
+            if [ ! -f "$src_zip" ]; then
+              echo "HATA: android_source.zip bulunamadi: $src_zip"
+              return 1
+            fi
+
+            if [ ! -f "android/.build_version" ] || [ "$(cat android/.build_version)" != "${ver}.stable" ] || [ ! -f "android/build/build.gradle" ]; then
+              rm -rf android/build
+              mkdir -p android/build
+              unzip -q -o "$src_zip" -d android/build || return 1
+              echo "${ver}.stable" > android/.build_version
+            fi
+
+            [ -f "android/build/gradlew" ] && chmod +x android/build/gradlew || true
+
+            python3 - <<'PYEOF' || return 1
+          import os
+          candidates = [
+              "android/build/AndroidManifest.xml",
+              "android/build/src/main/AndroidManifest.xml",
+          ]
+          manifest_path = next((p for p in candidates if os.path.isfile(p)), None)
+          if manifest_path:
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              features = [
+                  ("android.hardware.camera", '<uses-feature android:name="android.hardware.camera" android:required="false" />'),
+                  ("android.hardware.camera.any", '<uses-feature android:name="android.hardware.camera.any" android:required="false" />'),
+                  ("android.hardware.usb.host", '<uses-feature android:name="android.hardware.usb.host" android:required="false" />'),
+                  ("android.hardware.touchscreen", '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />'),
+              ]
+              missing = [tag for name, tag in features if f'android:name="{name}"' not in text]
+              if missing and "<application" in text:
+                  block = "\n    ".join(missing) + "\n    "
+                  text = text.replace("<application", block + "<application", 1)
+                  with open(manifest_path, "w", encoding="utf-8") as f:
+                      f.write(text)
+                  print(f"Manifest guncellendi: {manifest_path} (+{len(missing)} ozellik)")
+              else:
+                  print(f"Manifest kontrol edildi: {manifest_path}")
+          else:
+              print("Uyari: AndroidManifest.xml bulunamadi.")
+          PYEOF
+
+            echo "=== Gradle config ozeti ==="
+            grep -E "compileSdk|targetSdk|minSdk|buildTools|gradle" android/build/config.gradle android/build/build.gradle 2>/dev/null | head -n 30 || true
+
+            local sdkm=""
+            if [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+              sdkm="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            elif command -v sdkmanager >/dev/null 2>&1; then
+              sdkm="$(command -v sdkmanager)"
+            fi
+
+            if [ -n "$sdkm" ]; then
+              yes | "$sdkm" --licenses >/dev/null 2>&1 || true
+              local compile_sdk build_tools
+              compile_sdk=$(grep -Eo "compileSdk(Version)?[[:space:]]*[:=]?[[:space:]]*[0-9]+" android/build/config.gradle 2>/dev/null | grep -Eo "[0-9]+" | head -n 1 || true)
+              build_tools=$(grep -Eo "buildTools(Version)?[[:space:]]*[:=]?[[:space:]]*['\"][0-9.]+['\"]" android/build/config.gradle 2>/dev/null | grep -Eo "[0-9.]+" | head -n 1 || true)
+              if [ -n "$compile_sdk" ] && [ ! -d "${ANDROID_HOME}/platforms/android-${compile_sdk}" ]; then
+                echo "Eksik platform kuruluyor: platforms;android-${compile_sdk}"
+                "$sdkm" "platforms;android-${compile_sdk}" || true
+              fi
+              if [ -n "$build_tools" ] && [ ! -d "${ANDROID_HOME}/build-tools/${build_tools}" ]; then
+                echo "Eksik build-tools kuruluyor: build-tools;${build_tools}"
+                "$sdkm" "build-tools;${build_tools}" || true
+              fi
+            fi
+            return 0
+          }
+
+          run_export() {
+            local ver="$1"
+            local use_gradle="$2"
+            local log_base="$3"
+
+            rm -rf .godot build/MotionTempleTV.apk
+            install_godot "$ver" > "${log_base}.setup.log" 2>&1 || return 1
+            patch_project_files "$ver" "$use_gradle" >> "${log_base}.setup.log" 2>&1 || return 1
+
+            if [ "$use_gradle" = "true" ]; then
+              prepare_gradle_template "$ver" >> "${log_base}.setup.log" 2>&1 || return 1
+            fi
+
+            godot --headless --import --quit > "${log_base}.import.log" 2>&1 || true
+            if [ -f ".godot/extension_list.cfg" ]; then
+              cp .godot/extension_list.cfg "${log_base}.extensions.cfg"
+            fi
+
+            if [ "$ver" = "4.3" ] && [ "$GODOT_MODE" = "auto" ]; then
+              if grep -Eiq "compatibility_minimum|only compatible with|requires Godot 4\.4|newer version of Godot" "${log_base}.import.log"; then
+                echo "Import logunda Godot 4.4 uyumsuzlugu algilandi -> 4.4 deneniyor."
+                return 1
+              fi
+            fi
+
+            godot --headless --export-debug "Android TV" build/MotionTempleTV.apk > "${log_base}.export.log" 2>&1
+            local rc=$?
+            if [ "$rc" -ne 0 ] || [ ! -s "build/MotionTempleTV.apk" ]; then
+              echo "Export basarisiz (cikis kodu: ${rc})"
+              return 1
+            fi
+            local apk_size
+            apk_size=$(stat -c%s build/MotionTempleTV.apk)
+            if [ "$apk_size" -lt 1000000 ]; then
+              echo "APK beklenenden kucuk (${apk_size} byte)"
+              return 1
+            fi
+            echo "BASARILI -> build/MotionTempleTV.apk (${apk_size} byte)"
+            return 0
+          }
+
+          TRIED=""
+          ATTEMPT=0
+          SUCCESS="false"
+          FINAL_VER=""
+          FINAL_GRADLE=""
+          CURRENT_VER="$INIT_VER"
+          CURRENT_GRADLE="$INIT_GRADLE"
+
+          echo "## Android TV APK Derleme Ozeti" > build_logs/summary.md
+
+          while [ "$ATTEMPT" -lt 3 ]; do
+            KEY="${CURRENT_VER}:${CURRENT_GRADLE}"
+            case " $TRIED " in
+              *" $KEY "*) break ;;
+            esac
+            TRIED="$TRIED $KEY"
+            ATTEMPT=$((ATTEMPT + 1))
+
+            echo "========================================"
+            echo "Deneme ${ATTEMPT}: Godot ${CURRENT_VER} | Gradle=${CURRENT_GRADLE}"
+            echo "========================================"
+            LOG_BASE="build_logs/attempt${ATTEMPT}_godot${CURRENT_VER}_gradle${CURRENT_GRADLE}"
+
+            if run_export "$CURRENT_VER" "$CURRENT_GRADLE" "$LOG_BASE"; then
+              SUCCESS="true"
+              FINAL_VER="$CURRENT_VER"
+              FINAL_GRADLE="$CURRENT_GRADLE"
+              APK_HR=$(du -h build/MotionTempleTV.apk | cut -f1)
+              echo "- **Deneme ${ATTEMPT}** (Godot \`${CURRENT_VER}\`, Gradle \`${CURRENT_GRADLE}\`): BASARILI (${APK_HR})" >> build_logs/summary.md
+              if [ -f "${LOG_BASE}.extensions.cfg" ]; then
+                echo "- Kayitli GDExtension:" >> build_logs/summary.md
+                sed 's/^/  - `/' "${LOG_BASE}.extensions.cfg" | sed 's/$/`/' >> build_logs/summary.md
+              fi
+              break
+            fi
+
+            echo "- **Deneme ${ATTEMPT}** (Godot \`${CURRENT_VER}\`, Gradle \`${CURRENT_GRADLE}\`): BASARISIZ" >> build_logs/summary.md
+            COMBINED_LOG="${LOG_BASE}.combined.log"
+            cat "${LOG_BASE}.setup.log" "${LOG_BASE}.import.log" "${LOG_BASE}.export.log" > "$COMBINED_LOG" 2>/dev/null || true
+
+            echo "--- Deneme ${ATTEMPT} son hata satirlari ---"
+            grep -Ei "error|fail|exception|compatibility|gradle|missing|not found" "$COMBINED_LOG" | tail -n 20 || tail -n 20 "$COMBINED_LOG" || true
+
+            if [ "$GODOT_MODE" != "auto" ] && [ "$GRADLE_MODE" != "auto" ]; then
+              break
+            fi
+
+            NEXT_VER="$CURRENT_VER"
+            NEXT_GRADLE="$CURRENT_GRADLE"
+
+            if [ "$GRADLE_MODE" = "auto" ] && grep -Eiq "gradle|custom build|android build template|\.aar|manifest|leanback|merge.*manifest|duplicate class|androidx" "$COMBINED_LOG"; then
+              NEXT_GRADLE="true"
+            fi
+            if [ "$GODOT_MODE" = "auto" ] && grep -Eiq "compatibility|4\.4|gdextension|newer version|api version|failed to load.*extension|can't open dynamic library" "$COMBINED_LOG"; then
+              NEXT_VER="4.4"
+            fi
+
+            if [ "${NEXT_VER}:${NEXT_GRADLE}" = "$KEY" ]; then
+              if [ "$GODOT_MODE" = "auto" ] && [ "$CURRENT_VER" = "4.3" ]; then
+                NEXT_VER="4.4"
+              elif [ "$GRADLE_MODE" = "auto" ] && [ "$CURRENT_GRADLE" = "false" ]; then
+                NEXT_GRADLE="true"
+              elif [ "$GRADLE_MODE" = "auto" ] && [ "$CURRENT_GRADLE" = "true" ]; then
+                NEXT_GRADLE="false"
+              fi
+            fi
+
+            case " $TRIED " in
+              *" ${NEXT_VER}:${NEXT_GRADLE} "*)
+                if [ "$GRADLE_MODE" = "auto" ]; then
+                  ALT_GRADLE="true"
+                  [ "$CURRENT_GRADLE" = "true" ] && ALT_GRADLE="false"
+                  case " $TRIED " in
+                    *" ${CURRENT_VER}:${ALT_GRADLE} "*) ;;
+                    *)
+                      NEXT_VER="$CURRENT_VER"
+                      NEXT_GRADLE="$ALT_GRADLE"
+                      ;;
+                  esac
+                fi
+                ;;
+            esac
+
+            CURRENT_VER="$NEXT_VER"
+            CURRENT_GRADLE="$NEXT_GRADLE"
+          done
+
+          cat build_logs/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$SUCCESS" = "true" ]; then
+            echo "apk_ready=true" >> "$GITHUB_OUTPUT"
+            echo "final_ver=${FINAL_VER}" >> "$GITHUB_OUTPUT"
+            echo "final_gradle=${FINAL_GRADLE}" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            echo "apk_ready=false" >> "$GITHUB_OUTPUT"
+            echo "### Son deneme hata ozeti" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 45 "${COMBINED_LOG:-build_logs/summary.md}" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: APK Dosyasini Yukle
+        if: steps.build.outputs.apk_ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MotionTempleTV-APK
+          path: build/MotionTempleTV.apk
+
+      - name: Derleme Loglarini Yukle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MotionTempleTV-BuildLogs
+          path: build_logs/
