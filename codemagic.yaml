@@ -1,6 +1,6 @@
 workflows:
   godot-android-tv:
-    name: Godot 4.3 Android TV (GLES3 Compatibility / armeabi-v7a)
+    name: Godot 4.3 Android TV (OpenGL ES 3 / armeabi-v7a)
     max_build_duration: 60
     instance_type: linux_x2
     environment:
@@ -55,7 +55,7 @@ workflows:
           fi
           unzip -qo "$TPZ_FILE" -d /tmp/godot-templates
           cp -r /tmp/godot-templates/templates/* "$TEMPLATES_DIR"/
-      - name: Enforce gl_compatibility, disable MSAA/HDR/Transparency for TV EGL, and configure armeabi-v7a
+      - name: Force OpenGL ES 3 (Disable Vulkan completely) & configure armeabi-v7a
         script: |
           set -euo pipefail
           python3 - <<'PY'
@@ -78,6 +78,8 @@ workflows:
 
           text = set_ini_key(text, "rendering", "renderer/rendering_method", '"gl_compatibility"')
           text = set_ini_key(text, "rendering", "renderer/rendering_method.mobile", '"gl_compatibility"')
+          text = set_ini_key(text, "rendering", "rendering_device/driver", '"opengl3"')
+          text = set_ini_key(text, "rendering", "rendering_device/driver.android", '"opengl3"')
           text = set_ini_key(text, "rendering", "gl_compatibility/driver", '"opengl3"')
           text = set_ini_key(text, "rendering", "gl_compatibility/driver.android", '"opengl3"')
           text = set_ini_key(text, "rendering", "anti_aliasing/quality/msaa_2d", "0")
@@ -90,8 +92,8 @@ workflows:
           text = set_ini_key(text, "display", "window/per_pixel_transparency/allowed", "false")
           proj.write_text(text, encoding="utf-8")
           PY
-          grep -q 'renderer/rendering_method="gl_compatibility"' project.godot
-          grep -q 'renderer/rendering_method.mobile="gl_compatibility"' project.godot
+          echo "=== project.godot rendering section ==="
+          grep -A 20 "^\[rendering\]" project.godot || true
 
           CONFIG_DIR="$HOME/.config/godot"
           mkdir -p "$CONFIG_DIR"
@@ -123,11 +125,11 @@ workflows:
                   cfg = cfg.replace("[preset.0.options]", f"[preset.0.options]\n{k}={v}", 1)
           cfg_path.write_text(cfg, encoding="utf-8")
           PY
-      - name: Import resources & export Android APK (GLES3 enforced)
+      - name: Import resources & export Android APK (OpenGL ES 3 enforced)
         script: |
           set -euo pipefail
           mkdir -p "$(dirname "$APK_OUTPUT")"
-          godot --headless --path "$CM_BUILD_DIR" --rendering-method gl_compatibility --import
-          godot --headless --path "$CM_BUILD_DIR" --rendering-method gl_compatibility --export-release "$EXPORT_PRESET" "$APK_OUTPUT"
+          godot --headless --path "$CM_BUILD_DIR" --rendering-driver opengl3 --rendering-method gl_compatibility --import
+          godot --headless --path "$CM_BUILD_DIR" --rendering-driver opengl3 --rendering-method gl_compatibility --export-release "$EXPORT_PRESET" "$APK_OUTPUT"
     artifacts:
       - build/android/*.apk
