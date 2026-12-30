@@ -44,7 +44,6 @@ jobs:
             echo "HATA: Ne motion-temple-tv-godot.zip ne de project.godot bulundu!"
             exit 1
           fi
-          # Eski Vulkan/Mobile shader onbellegini temizle
           rm -rf .godot/shader_cache .godot/vulkan
           test -f "project.godot"
           test -f "export_presets.cfg"
@@ -101,12 +100,13 @@ jobs:
           url, tag = pick_asset(data)
           if not url:
               try:
+                  token = os.environ.get("GH_TOKEN", "")
+                  headers = {"Accept": "application/vnd.github+json"}
+                  if token:
+                      headers["Authorization"] = "Bearer " + token
                   req = urllib.request.Request(
                       "https://api.github.com/repos/j20001970/GDMP/releases?per_page=10",
-                      headers={
-                          "Accept": "application/vnd.github+json",
-                          "Authorization": f"Bearer {os.environ.get(\"GH_TOKEN\", \"\")}",
-                      },
+                      headers=headers,
                   )
                   with urllib.request.urlopen(req, timeout=20) as r:
                       releases = json.loads(r.read().decode("utf-8"))
@@ -138,7 +138,7 @@ jobs:
           fi
           rm -rf _gdmp_tmp
 
-          python3 - &lt;&lt;'PYEOF'
+          python3 - <<'PYEOF'
           import os, re, glob
           in_godot = (os.environ.get("INPUT_GODOT") or "auto").strip()
           in_gradle = (os.environ.get("INPUT_GRADLE") or "auto").strip()
@@ -147,7 +147,7 @@ jobs:
               with open(p, "r", encoding="utf-8", errors="ignore") as f:
                   txt = f.read()
               for maj, mn in re.findall(r'compatibility_minimum\s*=\s*"?(\d+)\.(\d+)', txt):
-                  if (int(maj), int(mn)) &gt;= (4, 4):
+                  if (int(maj), int(mn)) >= (4, 4):
                       rec_godot = "4.4"
           aar_files = glob.glob("addons/**/*.aar", recursive=True)
           gradle_files = glob.glob("addons/**/build.gradle*", recursive=True)
@@ -189,7 +189,7 @@ jobs:
           mv /tmp/godot_tpl/templates/* "$TPL_DIR/"
 
           MM=$(echo "$VER" | cut -d. -f1-2)
-          cat &lt;&lt;EOF &gt; "$HOME/.config/godot/editor_settings-${MM}.tres"
+          cat <<EOF > "$HOME/.config/godot/editor_settings-${MM}.tres"
           [gd_resource type="EditorSettings" format=3]
 
           [resource]
@@ -200,7 +200,7 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
 
-          TARGET_VER="$VER" TARGET_GRADLE="$USE_GRADLE" python3 - &lt;&lt;'PYEOF'
+          TARGET_VER="$VER" TARGET_GRADLE="$USE_GRADLE" python3 - <<'PYEOF'
           import os, re
           ver = os.environ["TARGET_VER"]
           use_gradle = os.environ["TARGET_GRADLE"].lower() == "true"
@@ -218,7 +218,7 @@ jobs:
               hdr = f"[{section}]"
               if hdr not in src:
                   return src.rstrip() + f"\n\n{hdr}\n{key}={value}\n"
-              pat = re.compile(rf"([{re.escape(section)}\][\s\S]*?)(?=\n[|$)")
+              pat = re.compile(rf"(\[{re.escape(section)}\][\s\S]*?)(?=\n\[|$)")
               def repl(m):
                   block = m.group(1)
                   kr = re.compile(rf"^{re.escape(key)}=.*$", re.M)
@@ -227,7 +227,6 @@ jobs:
                   return block.rstrip() + f"\n{key}={value}"
               return pat.sub(repl, src, count=1)
 
-          # TCL 55C715 (Android 11 / Mali-G52 / 2GB RAM) icin tam GLES3 uyumluluk ayarlari
           rendering_updates = {
               "renderer/rendering_method": '"gl_compatibility"',
               "renderer/rendering_method.mobile": '"gl_compatibility"',
@@ -307,22 +306,22 @@ jobs:
           if [ "$USE_GRADLE" = "true" ]; then
             mkdir -p android/build
             unzip -q -o "$TPL_DIR/android_source.zip" -d android/build
-            [ -f "android/build/gradlew" ] &amp;&amp; chmod +x android/build/gradlew
-            python3 - &lt;&lt;'PYEOF'
+            [ -f "android/build/gradlew" ] && chmod +x android/build/gradlew
+            python3 - <<'PYEOF'
           import os
           for p in ("android/build/AndroidManifest.xml", "android/build/src/main/AndroidManifest.xml"):
               if os.path.isfile(p):
                   with open(p, "r", encoding="utf-8") as f:
                       t = f.read()
                   feats = [
-                      ("android.hardware.camera", '&lt;uses-feature android:name="android.hardware.camera" android:required="false" /&gt;'),
-                      ("android.hardware.camera.any", '&lt;uses-feature android:name="android.hardware.camera.any" android:required="false" /&gt;'),
-                      ("android.hardware.usb.host", '&lt;uses-feature android:name="android.hardware.usb.host" android:required="false" /&gt;'),
-                      ("android.hardware.touchscreen", '&lt;uses-feature android:name="android.hardware.touchscreen" android:required="false" /&gt;'),
+                      ("android.hardware.camera", '<uses-feature android:name="android.hardware.camera" android:required="false" />'),
+                      ("android.hardware.camera.any", '<uses-feature android:name="android.hardware.camera.any" android:required="false" />'),
+                      ("android.hardware.usb.host", '<uses-feature android:name="android.hardware.usb.host" android:required="false" />'),
+                      ("android.hardware.touchscreen", '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />'),
                   ]
                   missing = [tag for name, tag in feats if f'android:name="{name}"' not in t]
-                  if missing and "&lt;application" in t:
-                      t = t.replace("&lt;application", "\n    ".join(missing) + "\n    &lt;application", 1)
+                  if missing and "<application" in t:
+                      t = t.replace("<application", "\n    ".join(missing) + "\n    <application", 1)
                       with open(p, "w", encoding="utf-8") as f:
                           f.write(t)
           PYEOF
