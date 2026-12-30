@@ -1,3 +1,4 @@
+workflows:
   godot-android-tv:
     name: Godot 4.3 Android TV (GLES3 Compatibility / armeabi-v7a)
     max_build_duration: 60
@@ -54,7 +55,7 @@
           fi
           unzip -qo "$TPZ_FILE" -d /tmp/godot-templates
           cp -r /tmp/godot-templates/templates/* "$TEMPLATES_DIR"/
-      - name: Enforce gl_compatibility, disable MSAA for TV EGL, and configure armeabi-v7a
+      - name: Enforce gl_compatibility, disable MSAA/HDR/Transparency for TV EGL, and configure armeabi-v7a
         script: |
           set -euo pipefail
           python3 - <<'PY'
@@ -74,12 +75,19 @@
                       return key_re.sub(f"{key}={value}", block)
                   return block.rstrip() + f"\n{key}={value}"
               return pattern.sub(repl, src, count=1)
+
           text = set_ini_key(text, "rendering", "renderer/rendering_method", '"gl_compatibility"')
           text = set_ini_key(text, "rendering", "renderer/rendering_method.mobile", '"gl_compatibility"')
           text = set_ini_key(text, "rendering", "gl_compatibility/driver", '"opengl3"')
           text = set_ini_key(text, "rendering", "gl_compatibility/driver.android", '"opengl3"')
           text = set_ini_key(text, "rendering", "anti_aliasing/quality/msaa_2d", "0")
           text = set_ini_key(text, "rendering", "anti_aliasing/quality/msaa_3d", "0")
+          text = set_ini_key(text, "rendering", "anti_aliasing/quality/screen_space_aa", "0")
+          text = set_ini_key(text, "rendering", "viewport/hdr_2d", "false")
+          text = set_ini_key(text, "rendering", "viewport/transparent_background", "false")
+          text = set_ini_key(text, "rendering", "textures/vram_compression/import_etc2_astc", "true")
+          text = set_ini_key(text, "display", "window/size/transparent", "false")
+          text = set_ini_key(text, "display", "window/per_pixel_transparency/allowed", "false")
           proj.write_text(text, encoding="utf-8")
           PY
           grep -q 'renderer/rendering_method="gl_compatibility"' project.godot
