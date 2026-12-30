@@ -251,7 +251,7 @@ public class NativeCameraTracker {
                     }
                 }, bgHandler);
 
-            } catch (CameraAccessException | SecurityException | RuntimeException e) {
+            } catch (CameraAccessException | RuntimeException e) {
                 triggerFallback("Camera2 başlatma hatası: " + e.getMessage());
             }
         });
