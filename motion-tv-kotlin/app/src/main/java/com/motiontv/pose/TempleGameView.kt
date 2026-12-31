@@ -10,9 +10,9 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -20,7 +20,7 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
-enum class GameState { MENU, PLAYING, GAME_OVER }
+enum class GameState { MENU, CALIBRATING, PLAYING, GAME_OVER }
 enum class ObstacleType { LOW_BARRIER, HIGH_BEAM, FULL_PILLAR }
 
 data class Obstacle(
@@ -49,7 +49,10 @@ data class Particle(
 class TempleGameView(
     context: Context,
     private val sound: SoundEngine,
-    private val onRequestRecalibrate: () -> Unit
+    initialProfile: MotionProfile,
+    private val onCalibrationModeChanged: (Boolean) -> Unit,
+    private val onProfileSaved: (MotionProfile) -> Unit,
+    private val onRequestQuickRecenter: () -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback, Runnable {
 
     @Volatile
@@ -61,13 +64,29 @@ class TempleGameView(
     @Volatile
     private var gameState = GameState.MENU
     @Volatile
-    private var poseSnapshot = PoseSnapshot()
+    private var currentProfile = initialProfile
     @Volatile
-    var previewBitmap: Bitmap? = null
+    private var motionSnapshot = MotionSnapshot()
+    @Volatile
+    var previewProvider: (() -> Bitmap?)? = null
     @Volatile
     var cameraNotice: String = "Kamera baslatiliyor..."
     @Volatile
     var cameraFps: Int = 0
+    @Volatile
+    var cameraResLabel: String = ""
+
+    // Menu secimi: 0 = Ust buton, 1 = Alt buton
+    private var menuSelectedIndex = if (initialProfile.calibrated) 0 else 1
+
+    private val calibrationWizard = CalibrationWizard(sound) { newProfile ->
+        currentProfile = newProfile
+        newProfile.saveTo(prefs)
+        onProfileSaved(newProfile)
+        onCalibrationModeChanged(false)
+        menuSelectedIndex = 0
+        startOrRestartGame()
+    }
 
     // Oyuncu durumu
     private var targetLane = 1
@@ -89,7 +108,6 @@ class TempleGameView(
     private var toastMsg = ""
     private var toastTimer = 0f
 
-    // Kumandasiz baslatma (El kaldirinca hizli, sadece durunca 3 sn otomatik baslat)
     private var startProgress = 0f
     private var stateLockTimer = 0f
 
@@ -111,17 +129,64 @@ class TempleGameView(
     private var lastH = 0
 
     init {
+        // 960x540 sabit GPU tamponu -> TV'de 0 CPU yukle 60 FPS
+        holder.setFixedSize(960, 540)
         holder.addCallback(this)
         isFocusable = true
         keepScreenOn = true
     }
 
+    fun startCalibrationWizard() {
+        synchronized(lock) {
+            sound.stopMusic()
+            calibrationWizard.reset()
+            gameState = GameState.CALIBRATING
+            startProgress = 0f
+            onCalibrationModeChanged(true)
+        }
+    }
+
+    fun cancelCalibrationToMenu(): Boolean {
+        synchronized(lock) {
+            if (gameState == GameState.CALIBRATING) {
+                gameState = GameState.MENU
+                onCalibrationModeChanged(false)
+                return true
+            }
+            return false
+        }
+    }
+
+    fun onMenuVerticalNav(delta: Int) {
+        synchronized(lock) {
+            if (gameState == GameState.MENU || gameState == GameState.GAME_OVER) {
+                menuSelectedIndex = (menuSelectedIndex + delta).coerceIn(0, 1)
+                startProgress = 0f
+                sound.playLane()
+            } else if (gameState == GameState.PLAYING) {
+                if (delta < 0) triggerJump() else triggerSlide()
+            }
+        }
+    }
+
     fun onConfirmAction() {
-        if (gameState == GameState.PLAYING) {
-            onRequestRecalibrate()
-            showToast("Merkez sifirlandi!")
-        } else {
-            startOrRestartGame()
+        synchronized(lock) {
+            when (gameState) {
+                GameState.MENU, GameState.GAME_OVER -> {
+                    if (menuSelectedIndex == 0) {
+                        startOrRestartGame()
+                    } else {
+                        startCalibrationWizard()
+                    }
+                }
+                GameState.CALIBRATING -> {
+                    calibrationWizard.skipCurrentStep()
+                }
+                GameState.PLAYING -> {
+                    onRequestQuickRecenter()
+                    showToast("Merkez sifirlandi!")
+                }
+            }
         }
     }
 
@@ -132,9 +197,9 @@ class TempleGameView(
         }
     }
 
-    fun updatePose(snapshot: PoseSnapshot) {
-        poseSnapshot = snapshot
-        if (gameState == GameState.PLAYING && snapshot.detected) {
+    fun updateMotion(snapshot: MotionSnapshot) {
+        motionSnapshot = snapshot
+        if (gameState == GameState.PLAYING && snapshot.active) {
             synchronized(lock) {
                 if (targetLane != snapshot.targetLane) {
                     targetLane = snapshot.targetLane
@@ -179,8 +244,8 @@ class TempleGameView(
     fun triggerJump() {
         synchronized(lock) {
             if (gameState != GameState.PLAYING) return
-            if (jumpY <= 0.02f) {
-                jumpVelocity = 2.65f
+            if (jumpY <= 0.03f) {
+                jumpVelocity = 2.75f
                 slideTimer = 0f
                 sound.playJump()
             }
@@ -192,7 +257,7 @@ class TempleGameView(
             if (gameState != GameState.PLAYING) return
             slideTimer = 0.72f
             if (jumpY > 0f) {
-                jumpVelocity = -2.8f
+                jumpVelocity = -3.0f
             }
             sound.playSlide()
         }
@@ -201,6 +266,7 @@ class TempleGameView(
     fun startOrRestartGame() {
         synchronized(lock) {
             gameState = GameState.PLAYING
+            onCalibrationModeChanged(false)
             targetLane = 1
             visualLane = 1f
             jumpY = 0f
@@ -216,7 +282,6 @@ class TempleGameView(
             obstacles.clear()
             coins.clear()
             particles.clear()
-            onRequestRecalibrate()
             sound.playStart()
             sound.startMusic()
         }
@@ -248,10 +313,19 @@ class TempleGameView(
             update(dt)
 
             val canvas = try {
-                holder.lockCanvas()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    holder.lockHardwareCanvas()
+                } else {
+                    holder.lockCanvas()
+                }
             } catch (_: Exception) {
-                null
+                try {
+                    holder.lockCanvas()
+                } catch (_: Exception) {
+                    null
+                }
             }
+
             if (canvas != null) {
                 try {
                     drawFrame(canvas)
@@ -264,9 +338,9 @@ class TempleGameView(
             }
 
             val frameMs = (System.nanoTime() - now) / 1_000_000L
-            if (frameMs < 15L) {
+            if (frameMs < 16L) {
                 try {
-                    Thread.sleep(15L - frameMs)
+                    Thread.sleep(16L - frameMs)
                 } catch (_: InterruptedException) {
                 }
             }
@@ -275,26 +349,30 @@ class TempleGameView(
 
     private fun update(dt: Float) {
         synchronized(lock) {
-            val snap = poseSnapshot
+            val snap = motionSnapshot
             if (stateLockTimer > 0f) stateLockTimer -= dt
             if (screenShake > 0f) screenShake = max(0f, screenShake - dt * 2.5f)
             if (toastTimer > 0f) toastTimer = max(0f, toastTimer - dt)
 
+            if (gameState == GameState.CALIBRATING) {
+                roadOffset = (roadOffset + dt * 0.18f) % 1f
+                calibrationWizard.update(dt, snap)
+                return
+            }
+
             if (gameState == GameState.MENU || gameState == GameState.GAME_OVER) {
                 roadOffset = (roadOffset + dt * 0.28f) % 1f
-                if (stateLockTimer <= 0f && snap.detected) {
-                    // El kaldirinca 0.6 saniyede aninda baslar; sadece kamerada durunca da 3 saniyede otomatik baslar
-                    val fillRate = if (snap.handRaised) 1.65f else if (gameState == GameState.MENU) 0.34f else 0f
-                    if (fillRate > 0f) {
-                        startProgress += dt * fillRate
-                        if (startProgress >= 1f) {
+                if (stateLockTimer <= 0f && snap.topMotion) {
+                    startProgress += dt * 1.55f
+                    if (startProgress >= 1f) {
+                        if (menuSelectedIndex == 0) {
                             startOrRestartGame()
+                        } else {
+                            startCalibrationWizard()
                         }
-                    } else {
-                        startProgress = max(0f, startProgress - dt * 1.4f)
                     }
                 } else {
-                    startProgress = max(0f, startProgress - dt * 1.6f)
+                    startProgress = max(0f, startProgress - dt * 1.2f)
                 }
                 updateParticles(dt)
                 return
@@ -308,7 +386,7 @@ class TempleGameView(
             runAnimPhase += dt * (10f + speed * 8f)
 
             val laneDiff = targetLane - visualLane
-            visualLane += laneDiff * min(1f, dt * 15f)
+            visualLane += laneDiff * min(1f, dt * 24f)
 
             if (jumpY > 0f || jumpVelocity > 0f) {
                 jumpY += jumpVelocity * dt
@@ -336,7 +414,7 @@ class TempleGameView(
 
                 if (obs.z in 0.055f..0.135f && abs(visualLane - obs.lane) < 0.44f) {
                     val avoided = when (obs.type) {
-                        ObstacleType.LOW_BARRIER -> jumpY > 0.24f
+                        ObstacleType.LOW_BARRIER -> jumpY > 0.22f
                         ObstacleType.HIGH_BEAM -> slideTimer > 0f
                         ObstacleType.FULL_PILLAR -> false
                     }
@@ -365,7 +443,7 @@ class TempleGameView(
                             lastW * 0.5f + (visualLane - 1f) * lastW * 0.17f,
                             lastH * 0.78f - jumpY * lastH * 0.22f,
                             Color.rgb(255, 215, 0),
-                            10
+                            8
                         )
                     }
                 }
@@ -413,7 +491,8 @@ class TempleGameView(
 
     private fun onCrash() {
         gameState = GameState.GAME_OVER
-        stateLockTimer = 0.9f
+        menuSelectedIndex = 0
+        stateLockTimer = 0.85f
         startProgress = 0f
         screenShake = 1f
         sound.stopMusic()
@@ -426,23 +505,23 @@ class TempleGameView(
             lastW * 0.5f + (visualLane - 1f) * lastW * 0.17f,
             lastH * 0.78f,
             Color.rgb(255, 90, 40),
-            26
+            20
         )
     }
 
     private fun spawnBurst(x: Float, y: Float, color: Int, count: Int) {
         for (i in 0 until count) {
             val angle = Random.nextFloat() * (Math.PI * 2.0)
-            val spd = 120f + Random.nextFloat() * 340f
+            val spd = 100f + Random.nextFloat() * 260f
             particles.add(
                 Particle(
                     x = x,
                     y = y,
                     vx = (cos(angle) * spd).toFloat(),
-                    vy = (sin(angle) * spd - 90f).toFloat(),
-                    life = 0.55f + Random.nextFloat() * 0.35f,
+                    vy = (sin(angle) * spd - 70f).toFloat(),
+                    life = 0.5f + Random.nextFloat() * 0.3f,
                     color = color,
-                    size = 6f + Random.nextFloat() * 9f
+                    size = 5f + Random.nextFloat() * 7f
                 )
             )
         }
@@ -454,7 +533,7 @@ class TempleGameView(
             val p = it.next()
             p.x += p.vx * dt
             p.y += p.vy * dt
-            p.vy += 450f * dt
+            p.vy += 380f * dt
             p.life -= dt
             if (p.life <= 0f) it.remove()
         }
@@ -502,21 +581,29 @@ class TempleGameView(
 
         canvas.save()
         if (screenShake > 0f) {
-            val mag = screenShake * 18f
+            val mag = screenShake * 14f
             canvas.translate((Random.nextFloat() * 2f - 1f) * mag, (Random.nextFloat() * 2f - 1f) * mag)
         }
 
         drawBackdrop(canvas, w, h)
         drawRoad(canvas, w, h)
 
-        synchronized(lock) {
-            val sortedObs = obstacles.sortedByDescending { it.z }
-            val sortedCoins = coins.sortedByDescending { it.z }
+        if (gameState == GameState.CALIBRATING) {
+            drawCalibrationOverlay(canvas, w, h)
+            canvas.restore()
+            return
+        }
 
-            for (c in sortedCoins) {
+        synchronized(lock) {
+            coins.sortByDescending { it.z }
+            obstacles.sortByDescending { it.z }
+
+            for (i in coins.indices) {
+                val c = coins[i]
                 if (c.z in 0.01f..1.05f) drawCoin(canvas, c, w, h)
             }
-            for (o in sortedObs) {
+            for (i in obstacles.indices) {
+                val o = obstacles[i]
                 if (o.z in 0.01f..1.05f) drawObstacle(canvas, o, w, h)
             }
 
@@ -525,11 +612,11 @@ class TempleGameView(
         }
 
         drawHud(canvas, w, h)
-        drawCameraAndPoseBox(canvas, w, h)
+        drawCameraBox(canvas, w, h)
 
         if (toastTimer > 0f && toastMsg.isNotEmpty()) {
             textPaint.textAlign = Paint.Align.CENTER
-            textPaint.textSize = h * 0.042f
+            textPaint.textSize = h * 0.044f
             textPaint.color = Color.rgb(120, 255, 175)
             canvas.drawText(toastMsg, w * 0.5f, h * 0.12f, textPaint)
         }
@@ -543,11 +630,151 @@ class TempleGameView(
         canvas.restore()
     }
 
+    private fun drawCalibrationOverlay(canvas: Canvas, w: Float, h: Float) {
+        val snap = motionSnapshot
+
+        // Koyu yari saydam arka plan
+        paint.color = Color.argb(215, 10, 14, 26)
+        canvas.drawRect(0f, 0f, w, h, paint)
+
+        // Ust baslik
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = Color.rgb(255, 215, 65)
+        textPaint.textSize = h * 0.068f
+        canvas.drawText("HAREKETLERINI OGRET", w * 0.5f, h * 0.10f, textPaint)
+
+        // Sol tarafta BUYUK canli kamera kutusu
+        val camLeft = w * 0.04f
+        val camTop = h * 0.16f
+        val camW = w * 0.44f
+        val camH = h * 0.68f
+
+        paint.color = Color.rgb(16, 22, 36)
+        rectF.set(camLeft, camTop, camLeft + camW, camTop + camH)
+        canvas.drawRoundRect(rectF, 16f, 16f, paint)
+
+        val bmp = previewProvider?.invoke()
+        if (bmp != null && !bmp.isRecycled) {
+            rectF.set(camLeft + 4f, camTop + 4f, camLeft + camW - 4f, camTop + camH - 4f)
+            canvas.drawBitmap(bmp, null, rectF, bitmapPaint)
+        }
+
+        // Kalibrasyon rehber cizgileri (kamera icinde)
+        val refX = if (calibrationWizard.step == CalibrationStep.CENTER) 0.5f else calibrationWizard.calNeutralX
+        val refTopY = if (calibrationWizard.step == CalibrationStep.CENTER) snap.topY else calibrationWizard.calBaseTopY
+
+        paint.strokeWidth = 2.5f
+        paint.color = Color.argb(170, 255, 255, 255)
+        val midX = camLeft + refX * camW
+        canvas.drawLine(midX, camTop + 6f, midX, camTop + camH - 6f, paint)
+
+        // Bas/omuz referans cizgisi
+        paint.color = Color.argb(190, 80, 240, 255)
+        val topLineY = camTop + refTopY.coerceIn(0.08f, 0.90f) * camH
+        canvas.drawLine(camLeft + 6f, topLineY, camLeft + camW - 6f, topLineY, paint)
+
+        // Canli oyuncu sari noktasi
+        val dotX = camLeft + snap.playerX.coerceIn(0.04f, 0.96f) * camW
+        val dotY = camTop + snap.topY.coerceIn(0.04f, 0.96f) * camH
+        paint.color = Color.rgb(255, 235, 50)
+        canvas.drawCircle(dotX, dotY, 10f, paint)
+
+        // Kamera cercevesi
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 4f
+        paint.color = if (snap.hasMotionNow) Color.rgb(65, 245, 150) else Color.rgb(255, 165, 55)
+        rectF.set(camLeft, camTop, camLeft + camW, camTop + camH)
+        canvas.drawRoundRect(rectF, 16f, 16f, paint)
+        paint.style = Paint.Style.FILL
+
+        // Sag tarafta ADIM TALIMATI VE TEKRAR GOSTERGESI
+        val panelLeft = w * 0.52f
+        val panelW = w * 0.44f
+        val panelCx = panelLeft + panelW * 0.5f
+
+        paint.color = Color.argb(210, 20, 30, 48)
+        rectF.set(panelLeft, camTop, panelLeft + panelW, camTop + camH)
+        canvas.drawRoundRect(rectF, 18f, 18f, paint)
+
+        // Adim basligi
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = Color.rgb(110, 235, 255)
+        textPaint.textSize = h * 0.048f
+        canvas.drawText(calibrationWizard.stepTitle(), panelCx, camTop + camH * 0.16f, textPaint)
+
+        // Buyuk hareket simgesi / yon oku
+        val bigIcon = when (calibrationWizard.step) {
+            CalibrationStep.CENTER -> "● MERKEZ ●"
+            CalibrationStep.LEFT -> "◀◀ SOLA ADIM"
+            CalibrationStep.RIGHT -> "SAGA ADIM ▶▶"
+            CalibrationStep.JUMP -> "▲▲ ZIPLA ▲▲"
+            CalibrationStep.DUCK -> "▼▼ EGIL ▼▼"
+            CalibrationStep.COMPLETE -> "✓ HAZIR!"
+        }
+        textPaint.color = when (calibrationWizard.step) {
+            CalibrationStep.COMPLETE -> Color.rgb(80, 255, 145)
+            CalibrationStep.JUMP -> Color.rgb(110, 255, 130)
+            CalibrationStep.DUCK -> Color.rgb(215, 130, 255)
+            else -> Color.rgb(255, 225, 70)
+        }
+        textPaint.textSize = h * 0.066f
+        canvas.drawText(bigIcon, panelCx, camTop + camH * 0.36f, textPaint)
+
+        // Canli yonlendirme metni
+        textPaint.color = if (calibrationWizard.waitingForReturn) Color.rgb(255, 210, 90) else Color.WHITE
+        textPaint.textSize = h * 0.036f
+        canvas.drawText(calibrationWizard.liveHint, panelCx, camTop + camH * 0.50f, textPaint)
+
+        // 3 Tekrar daireleri (Adim 2-5) veya Ilerleme cubugu (Adim 1 / Complete)
+        if (calibrationWizard.step != CalibrationStep.CENTER && calibrationWizard.step != CalibrationStep.COMPLETE) {
+            val dotR = h * 0.040f
+            val spacing = panelW * 0.22f
+            val cyDots = camTop + camH * 0.68f
+            for (i in 0 until CalibrationWizard.REQUIRED_REPS) {
+                val dx = panelCx + (i - 1) * spacing
+                val done = i < calibrationWizard.currentRep
+                paint.color = if (done) Color.rgb(55, 230, 125) else Color.rgb(50, 66, 92)
+                canvas.drawCircle(dx, cyDots, dotR, paint)
+
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 3.5f
+                paint.color = Color.WHITE
+                canvas.drawCircle(dx, cyDots, dotR, paint)
+                paint.style = Paint.Style.FILL
+
+                textPaint.color = Color.WHITE
+                textPaint.textSize = h * 0.038f
+                canvas.drawText(if (done) "✓" else "${i + 1}", dx, cyDots + h * 0.013f, textPaint)
+            }
+        } else {
+            val barW = panelW * 0.80f
+            val barH = h * 0.055f
+            val barLeft = panelCx - barW * 0.5f
+            val barTop = camTop + camH * 0.65f
+
+            paint.color = Color.rgb(42, 56, 80)
+            rectF.set(barLeft, barTop, barLeft + barW, barTop + barH)
+            canvas.drawRoundRect(rectF, 14f, 14f, paint)
+
+            val p = calibrationWizard.stepProgress.coerceIn(0f, 1f)
+            if (p > 0f) {
+                paint.color = Color.rgb(55, 230, 125)
+                rectF.set(barLeft, barTop, barLeft + barW * p, barTop + barH)
+                canvas.drawRoundRect(rectF, 14f, 14f, paint)
+            }
+        }
+
+        // Alt bilgi satiri
+        textPaint.color = Color.rgb(175, 195, 220)
+        textPaint.textSize = h * 0.027f
+        canvas.drawText("Kumanda OK: Adimi Gec   •   GERI: Menuye Don", w * 0.5f, h * 0.93f, textPaint)
+    }
+
     private fun drawBackdrop(canvas: Canvas, w: Float, h: Float) {
         val horizonY = h * 0.33f
 
         paint.shader = skyGradient
-        canvas.drawRect(0f, 0f, w, horizonY + 10f, paint)
+        canvas.drawRect(0f, 0f, w, horizonY + 8f, paint)
         paint.shader = null
 
         paint.color = Color.argb(220, 255, 200, 95)
@@ -579,7 +806,7 @@ class TempleGameView(
         paint.color = Color.rgb(74, 68, 62)
         canvas.drawPath(roadPath, paint)
 
-        val segments = 14
+        val segments = 12
         for (i in 0 until segments) {
             val z1 = ((i.toFloat() - roadOffset) / segments).coerceIn(0f, 1.05f)
             val z2 = (((i + 1).toFloat() - roadOffset) / segments).coerceIn(0f, 1.05f)
@@ -602,7 +829,7 @@ class TempleGameView(
             }
 
             paint.color = if (i % 2 == 0) Color.rgb(176, 134, 72) else Color.rgb(122, 92, 54)
-            paint.strokeWidth = max(3f, hw1 * 0.08f)
+            paint.strokeWidth = max(2.5f, hw1 * 0.08f)
             canvas.drawLine(w * 0.5f - hw2, y2, w * 0.5f - hw1, y1, paint)
             canvas.drawLine(w * 0.5f + hw2, y2, w * 0.5f + hw1, y1, paint)
 
@@ -623,7 +850,7 @@ class TempleGameView(
         }
 
         paint.color = Color.argb(145, 255, 215, 130)
-        paint.strokeWidth = 4f
+        paint.strokeWidth = 3f
         for (div in floatArrayOf(-1f / 3f, 1f / 3f)) {
             canvas.drawLine(
                 w * 0.5f + topHalf * div, horizonY,
@@ -645,13 +872,13 @@ class TempleGameView(
                 val bh = h * 0.14f * p
                 paint.color = Color.rgb(215, 58, 42)
                 rectF.set(cx - bw * 0.5f, y - bh, cx + bw * 0.5f, y)
-                canvas.drawRoundRect(rectF, 10f * p, 10f * p, paint)
+                canvas.drawRoundRect(rectF, 8f * p, 8f * p, paint)
 
                 paint.color = Color.rgb(255, 195, 55)
                 canvas.drawRect(cx - bw * 0.46f, y - bh, cx + bw * 0.46f, y - bh * 0.72f, paint)
 
                 if (obs.z < 0.65f) {
-                    textPaint.textSize = max(14f, 30f * p)
+                    textPaint.textSize = max(12f, 26f * p)
                     textPaint.textAlign = Paint.Align.CENTER
                     textPaint.color = Color.WHITE
                     canvas.drawText("ZIPLA", cx, y - bh * 0.25f, textPaint)
@@ -670,13 +897,13 @@ class TempleGameView(
 
                 paint.color = Color.rgb(142, 46, 205)
                 rectF.set(cx - bw * 0.52f, y - totalH, cx + bw * 0.52f, y - totalH + beamThick)
-                canvas.drawRoundRect(rectF, 8f * p, 8f * p, paint)
+                canvas.drawRoundRect(rectF, 7f * p, 7f * p, paint)
 
                 paint.color = Color.rgb(110, 235, 255)
                 canvas.drawRect(cx - bw * 0.46f, y - totalH + beamThick * 0.78f, cx + bw * 0.46f, y - totalH + beamThick, paint)
 
                 if (obs.z < 0.65f) {
-                    textPaint.textSize = max(14f, 30f * p)
+                    textPaint.textSize = max(12f, 26f * p)
                     textPaint.textAlign = Paint.Align.CENTER
                     textPaint.color = Color.WHITE
                     canvas.drawText("EGIL", cx, y - totalH + beamThick * 0.65f, textPaint)
@@ -688,7 +915,7 @@ class TempleGameView(
                 val bh = h * 0.42f * p
                 paint.color = Color.rgb(112, 96, 86)
                 rectF.set(cx - bw * 0.5f, y - bh, cx + bw * 0.5f, y)
-                canvas.drawRoundRect(rectF, 12f * p, 12f * p, paint)
+                canvas.drawRoundRect(rectF, 10f * p, 10f * p, paint)
 
                 paint.color = Color.rgb(78, 66, 58)
                 canvas.drawRect(cx + bw * 0.1f, y - bh, cx + bw * 0.5f, y, paint)
@@ -702,7 +929,7 @@ class TempleGameView(
         val y = roadY(c.z, h)
         val cx = laneCenterX(c.lane.toFloat(), c.z, w)
         val p = projectDepth(c.z)
-        val radius = max(5f, h * 0.042f * p)
+        val radius = max(4f, h * 0.042f * p)
         val lift = (0.06f + c.yOffset) * h * p
         val spinWidth = max(0.28f, abs(cos(runAnimPhase * 0.8f + c.z * 8f)))
 
@@ -770,7 +997,8 @@ class TempleGameView(
     }
 
     private fun drawParticles(canvas: Canvas) {
-        for (p in particles) {
+        for (i in particles.indices) {
+            val p = particles[i]
             paint.color = p.color
             paint.alpha = (p.life.coerceIn(0f, 1f) * 255).toInt()
             canvas.drawCircle(p.x, p.y, p.size, paint)
@@ -779,172 +1007,163 @@ class TempleGameView(
     }
 
     private fun drawHud(canvas: Canvas, w: Float, h: Float) {
-        val pad = w * 0.022f
+        val pad = w * 0.02f
 
-        paint.color = Color.argb(155, 12, 14, 24)
-        rectF.set(pad, pad, pad + w * 0.29f, pad + h * 0.18f)
-        canvas.drawRoundRect(rectF, 18f, 18f, paint)
+        paint.color = Color.argb(165, 12, 14, 24)
+        rectF.set(pad, pad, pad + w * 0.34f, pad + h * 0.19f)
+        canvas.drawRoundRect(rectF, 14f, 14f, paint)
 
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = Color.WHITE
-        textPaint.textSize = h * 0.045f
-        canvas.drawText("SKOR: $score", pad + 18f, pad + h * 0.060f, textPaint)
+        textPaint.textSize = h * 0.046f
+        canvas.drawText("SKOR: $score", pad + 14f, pad + h * 0.060f, textPaint)
 
         textPaint.color = Color.rgb(255, 215, 50)
         textPaint.textSize = h * 0.034f
-        canvas.drawText("ALTIN: $coinsCollected   REKOR: $bestScore", pad + 18f, pad + h * 0.112f, textPaint)
+        canvas.drawText("ALTIN: $coinsCollected   REKOR: $bestScore", pad + 14f, pad + h * 0.112f, textPaint)
 
-        textPaint.color = Color.rgb(150, 230, 255)
-        textPaint.textSize = h * 0.024f
-        val statusLine = if (cameraNotice.isNotEmpty()) {
-            "v3 • $cameraNotice"
+        textPaint.color = Color.rgb(110, 255, 190)
+        textPaint.textSize = h * 0.023f
+        val snap = motionSnapshot
+        val profTag = if (currentProfile.calibrated) "OZEL PROFIL" else "VARSAYILAN"
+        val info = if (cameraNotice.isNotEmpty()) {
+            "v5 • $cameraNotice"
         } else {
-            "v3 • ${distanceMeters.toInt()}m • HIZ x${String.format(Locale.US, "%.1f", speed / 0.56f)} • ${cameraFps}fps"
+            "v5 • $profTag • ${snap.processMs}ms • ${cameraFps}fps $cameraResLabel"
         }
-        canvas.drawText(statusLine, pad + 18f, pad + h * 0.155f, textPaint)
+        canvas.drawText(info, pad + 14f, pad + h * 0.158f, textPaint)
     }
 
-    private fun drawCameraAndPoseBox(canvas: Canvas, w: Float, h: Float) {
-        val snap = poseSnapshot
-        val boxW = w * 0.20f
-        val boxH = h * 0.27f
-        val left = w - boxW - w * 0.022f
-        val top = w * 0.022f
+    private fun drawCameraBox(canvas: Canvas, w: Float, h: Float) {
+        val snap = motionSnapshot
+        val boxW = w * 0.22f
+        val boxH = h * 0.30f
+        val left = w - boxW - w * 0.02f
+        val top = w * 0.02f
         val videoH = boxH * 0.78f
 
-        // Kutu arka plani
-        paint.color = Color.argb(200, 10, 16, 28)
+        paint.color = Color.argb(210, 10, 16, 28)
         rectF.set(left, top, left + boxW, top + boxH)
-        canvas.drawRoundRect(rectF, 16f, 16f, paint)
+        canvas.drawRoundRect(rectF, 14f, 14f, paint)
 
-        // Canli kamera onizlemesi (aynalanmis)
-        val bmp = previewBitmap
+        val bmp = previewProvider?.invoke()
         if (bmp != null && !bmp.isRecycled) {
-            canvas.save()
-            rectF.set(left + 4f, top + 4f, left + boxW - 4f, top + videoH)
-            canvas.clipRect(rectF)
-            canvas.scale(-1f, 1f, left + boxW * 0.5f, top + videoH * 0.5f)
+            rectF.set(left + 3f, top + 3f, left + boxW - 3f, top + videoH)
             canvas.drawBitmap(bmp, null, rectF, bitmapPaint)
-            canvas.restore()
         }
 
-        // Merkez referans cizgileri
-        paint.color = Color.argb(90, 255, 255, 255)
-        paint.strokeWidth = 2f
-        val cxLine = left + snap.neutralX * boxW
-        val cyLine = top + snap.neutralY * videoH
-        canvas.drawLine(cxLine, top + 6f, cxLine, top + videoH, paint)
-        canvas.drawLine(left + 6f, cyLine, left + boxW - 6f, cyLine, paint)
+        // Kisisel kalibre edilmis Sol / Sag serit cizgileri
+        paint.strokeWidth = 1.5f
+        paint.color = Color.argb(130, 255, 255, 255)
+        val leftDiv = left + (snap.neutralX - snap.leftEnterOffset).coerceIn(0.08f, 0.48f) * boxW
+        val rightDiv = left + (snap.neutralX + snap.rightEnterOffset).coerceIn(0.52f, 0.92f) * boxW
+        canvas.drawLine(leftDiv, top + 4f, leftDiv, top + videoH, paint)
+        canvas.drawLine(rightDiv, top + 4f, rightDiv, top + videoH, paint)
 
-        // Iskelet cizimi (video ustunde)
-        if (snap.detected && snap.points.size >= 22) {
-            val pts = snap.points
-            fun px(idx: Int) = left + pts[idx * 2].coerceIn(0.04f, 0.96f) * boxW
-            fun py(idx: Int) = top + pts[idx * 2 + 1].coerceIn(0.04f, 0.96f) * videoH
+        // Kisisel kalibre edilmis Ziplama (ust yesil) ve Egilme (alt mor) cizgileri
+        paint.color = Color.argb(165, 80, 255, 140)
+        val jumpLineY = top + (snap.baseTopY - snap.jumpDeltaY).coerceIn(0.05f, 0.85f) * videoH
+        canvas.drawLine(left + 4f, jumpLineY, left + boxW - 4f, jumpLineY, paint)
 
-            paint.color = Color.rgb(60, 255, 190)
-            paint.strokeWidth = 4f
-            val links = arrayOf(
-                intArrayOf(1, 2), intArrayOf(1, 3), intArrayOf(3, 5),
-                intArrayOf(2, 4), intArrayOf(4, 6), intArrayOf(1, 7),
-                intArrayOf(2, 8), intArrayOf(7, 8), intArrayOf(7, 9), intArrayOf(8, 10)
-            )
-            for (l in links) {
-                canvas.drawLine(px(l[0]), py(l[0]), px(l[1]), py(l[1]), paint)
-            }
-            paint.color = Color.rgb(255, 235, 70)
-            for (i in 0 until 11) {
-                canvas.drawCircle(px(i), py(i), if (i == 0) 6f else 4f, paint)
-            }
-        }
+        paint.color = Color.argb(165, 220, 110, 255)
+        val duckLineY = top + (snap.baseTopY + snap.duckDeltaY).coerceIn(0.15f, 0.95f) * videoH
+        canvas.drawLine(left + 4f, duckLineY, left + boxW - 4f, duckLineY, paint)
 
-        // Cerceve
+        // Oyuncu sari takip noktasi
+        val dotX = left + snap.playerX.coerceIn(0.05f, 0.95f) * boxW
+        val dotY = top + snap.topY.coerceIn(0.05f, 0.95f) * videoH
+        paint.color = Color.rgb(255, 235, 50)
+        canvas.drawCircle(dotX, dotY, 6f, paint)
+
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 3.5f
-        paint.color = if (snap.detected) Color.rgb(65, 235, 140) else Color.rgb(255, 145, 50)
+        paint.strokeWidth = 3f
+        paint.color = if (snap.active) Color.rgb(65, 245, 150) else Color.rgb(255, 155, 55)
         rectF.set(left, top, left + boxW, top + boxH)
-        canvas.drawRoundRect(rectF, 16f, 16f, paint)
+        canvas.drawRoundRect(rectF, 14f, 14f, paint)
         paint.style = Paint.Style.FILL
 
-        // Alt durum etiketi
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = h * 0.025f
-        textPaint.color = if (snap.detected) Color.rgb(120, 255, 165) else Color.rgb(255, 185, 95)
-        canvas.drawText(snap.statusLabel, left + boxW * 0.5f, top + boxH - 12f, textPaint)
+        textPaint.textSize = h * 0.026f
+        textPaint.color = if (snap.active) Color.rgb(120, 255, 170) else Color.rgb(255, 190, 95)
+        canvas.drawText(snap.statusLabel, left + boxW * 0.5f, top + boxH - 10f, textPaint)
     }
 
     private fun drawMenuOverlay(canvas: Canvas, w: Float, h: Float) {
-        paint.color = Color.argb(135, 10, 10, 22)
+        paint.color = Color.argb(145, 10, 10, 22)
         canvas.drawRect(0f, 0f, w, h, paint)
 
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = Color.rgb(255, 215, 65)
-        textPaint.textSize = h * 0.10f
-        canvas.drawText("MOTION TEMPLE TV", w * 0.5f, h * 0.30f, textPaint)
+        textPaint.textSize = h * 0.092f
+        canvas.drawText("MOTION TEMPLE v5", w * 0.5f, h * 0.25f, textPaint)
 
         textPaint.color = Color.WHITE
-        textPaint.textSize = h * 0.038f
-        canvas.drawText("Sola/Saga adim at  •  Ziplamak icin sicra  •  Egilmek icin comel", w * 0.5f, h * 0.42f, textPaint)
-
-        val msg = if (poseSnapshot.detected) {
-            "OYUN BASLIYOR... (EL KALDIR = ANINDA BASLA)"
+        textPaint.textSize = h * 0.034f
+        val sub = if (currentProfile.calibrated) {
+            "Kisisel hareket profilin aktif! El salla veya OK tusuna bas"
         } else {
-            "KAMERADA GORUN VEYA OK TUSUNA BAS"
+            "Ilk kurulum: En iyi tepki icin once hareketlerini 3'er kez ogret"
         }
-        drawStartProgressButton(canvas, w, h, msg, "Kumanda OK / Yön tuslari her zaman aktiftir")
+        canvas.drawText(sub, w * 0.5f, h * 0.34f, textPaint)
+
+        val playLabel = if (currentProfile.calibrated) "OYUNA BASLA (KAYITLI PROFIL)" else "DIREKT OYNA"
+        val calLabel = if (currentProfile.calibrated) "HAREKETLERI YENIDEN OGRET (5 ADIM)" else "HAREKETLERINI OGRET (ONERILEN)"
+
+        drawSelectableButton(canvas, w, h, h * 0.44f, playLabel, selected = (menuSelectedIndex == 0))
+        drawSelectableButton(canvas, w, h, h * 0.62f, calLabel, selected = (menuSelectedIndex == 1))
+
+        textPaint.color = Color.rgb(190, 215, 235)
+        textPaint.textSize = h * 0.027f
+        canvas.drawText("Secili butonu acmak icin EL SALLA veya OK tusuna bas • YUKARI/ASAGI ile degistir", w * 0.5f, h * 0.84f, textPaint)
     }
 
     private fun drawGameOverOverlay(canvas: Canvas, w: Float, h: Float) {
-        paint.color = Color.argb(165, 20, 8, 16)
+        paint.color = Color.argb(170, 20, 8, 16)
         canvas.drawRect(0f, 0f, w, h, paint)
 
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = Color.rgb(255, 95, 75)
-        textPaint.textSize = h * 0.092f
-        canvas.drawText("OYUN BITTI!", w * 0.5f, h * 0.27f, textPaint)
+        textPaint.textSize = h * 0.085f
+        canvas.drawText("OYUN BITTI!", w * 0.5f, h * 0.22f, textPaint)
 
         textPaint.color = Color.WHITE
-        textPaint.textSize = h * 0.050f
-        canvas.drawText("SKOR: $score   •   ALTIN: $coinsCollected", w * 0.5f, h * 0.39f, textPaint)
+        textPaint.textSize = h * 0.046f
+        canvas.drawText("SKOR: $score   •   ALTIN: $coinsCollected   •   REKOR: $bestScore", w * 0.5f, h * 0.32f, textPaint)
 
-        textPaint.color = Color.rgb(255, 215, 65)
-        textPaint.textSize = h * 0.036f
-        canvas.drawText("EN IYI REKOR: $bestScore", w * 0.5f, h * 0.47f, textPaint)
+        drawSelectableButton(canvas, w, h, h * 0.44f, "TEKRAR OYNA", selected = (menuSelectedIndex == 0))
+        drawSelectableButton(canvas, w, h, h * 0.62f, "HAREKETLERI YENIDEN OGRET", selected = (menuSelectedIndex == 1))
 
-        drawStartProgressButton(canvas, w, h, "TEKRAR ICIN ELINI KALDIR", "veya Kumanda OK tusuna bas")
+        textPaint.color = Color.rgb(190, 215, 235)
+        textPaint.textSize = h * 0.027f
+        canvas.drawText("Secili buton icin EL SALLA veya OK tusuna bas", w * 0.5f, h * 0.84f, textPaint)
     }
 
-    private fun drawStartProgressButton(canvas: Canvas, w: Float, h: Float, mainMsg: String, subMsg: String) {
-        val btnW = w * 0.62f
-        val btnH = h * 0.14f
+    private fun drawSelectableButton(canvas: Canvas, w: Float, h: Float, top: Float, label: String, selected: Boolean) {
+        val btnW = w * 0.58f
+        val btnH = h * 0.13f
         val left = (w - btnW) * 0.5f
-        val top = h * 0.58f
 
-        paint.color = Color.argb(215, 26, 48, 72)
+        paint.color = if (selected) Color.argb(230, 28, 58, 92) else Color.argb(180, 22, 28, 44)
         rectF.set(left, top, left + btnW, top + btnH)
-        canvas.drawRoundRect(rectF, 26f, 26f, paint)
+        canvas.drawRoundRect(rectF, 20f, 20f, paint)
 
-        val progress = startProgress.coerceIn(0f, 1f)
-        if (progress > 0f) {
-            paint.color = Color.rgb(46, 210, 115)
-            rectF.set(left, top, left + btnW * progress, top + btnH)
-            canvas.drawRoundRect(rectF, 26f, 26f, paint)
+        if (selected && startProgress > 0f) {
+            paint.color = Color.rgb(46, 215, 115)
+            rectF.set(left, top, left + btnW * startProgress.coerceIn(0f, 1f), top + btnH)
+            canvas.drawRoundRect(rectF, 20f, 20f, paint)
         }
 
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 4f
-        paint.color = Color.rgb(95, 240, 170)
+        paint.strokeWidth = if (selected) 4.5f else 2f
+        paint.color = if (selected) Color.rgb(95, 245, 175) else Color.argb(120, 160, 180, 200)
         rectF.set(left, top, left + btnW, top + btnH)
-        canvas.drawRoundRect(rectF, 26f, 26f, paint)
+        canvas.drawRoundRect(rectF, 20f, 20f, paint)
         paint.style = Paint.Style.FILL
 
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.color = Color.WHITE
-        textPaint.textSize = h * 0.038f
-        canvas.drawText(mainMsg, w * 0.5f, top + btnH * 0.62f, textPaint)
-
-        textPaint.color = Color.rgb(200, 220, 235)
-        textPaint.textSize = h * 0.029f
-        canvas.drawText(subMsg, w * 0.5f, top + btnH + h * 0.06f, textPaint)
+        textPaint.color = if (selected) Color.WHITE else Color.rgb(190, 205, 220)
+        textPaint.textSize = h * 0.036f
+        val prefix = if (selected) "▶ " else ""
+        canvas.drawText("$prefix$label", w * 0.5f, top + btnH * 0.62f, textPaint)
     }
 }

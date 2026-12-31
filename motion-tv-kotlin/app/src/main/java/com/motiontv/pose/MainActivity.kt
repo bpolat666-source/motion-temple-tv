@@ -1,9 +1,8 @@
 package com.motiontv.pose
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Size
@@ -17,17 +16,15 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
-import com.google.mediapipe.framework.image.BitmapImageBuilder
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var gameView: TempleGameView
     private lateinit var soundEngine: SoundEngine
-    private var motionDetector: PoseMotionDetector? = null
+    private lateinit var motionTracker: TurboMotionTracker
     private val cameraExecutor = Executors.newSingleThreadExecutor()
 
-    private var lastTimestampMs = 0L
     private var frameCounter = 0
     private var fpsWindowStart = 0L
 
@@ -45,26 +42,30 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        val prefs = getSharedPreferences("motion_temple_prefs", Context.MODE_PRIVATE)
+        val savedProfile = MotionProfile.loadFrom(prefs)
+
         soundEngine = SoundEngine()
         gameView = TempleGameView(
             context = this,
             sound = soundEngine,
-            onRequestRecalibrate = { motionDetector?.recalibrate() }
+            initialProfile = savedProfile,
+            onCalibrationModeChanged = { active -> motionTracker.calibrationMode = active },
+            onProfileSaved = { newProfile -> motionTracker.applyProfile(newProfile) },
+            onRequestQuickRecenter = { motionTracker.quickRecenter() }
         )
+
+        motionTracker = TurboMotionTracker(
+            initialProfile = savedProfile,
+            onAction = { action -> gameView.handleMotionAction(action) },
+            onSnapshot = { snap -> gameView.updateMotion(snap) }
+        )
+        gameView.previewProvider = { motionTracker.latestPreview }
+
         gameView.setOnClickListener {
             gameView.onConfirmAction()
         }
         setContentView(gameView)
-
-        try {
-            motionDetector = PoseMotionDetector(
-                context = this,
-                onAction = { action -> gameView.handleMotionAction(action) },
-                onPoseUpdate = { snapshot -> gameView.updatePose(snapshot) }
-            )
-        } catch (e: Exception) {
-            gameView.cameraNotice = "Pose hatasi: ${e.message}"
-        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
@@ -90,17 +91,21 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                gameView.triggerJump()
+                gameView.onMenuVerticalNav(-1)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                gameView.triggerSlide()
+                gameView.onMenuVerticalNav(1)
                 return true
             }
             KeyEvent.KEYCODE_MENU -> {
-                motionDetector?.recalibrate()
-                gameView.showToast("Merkez sifirlandi!")
+                gameView.startCalibrationWizard()
                 return true
+            }
+            KeyEvent.KEYCODE_BACK -> {
+                if (gameView.cancelCalibrationToMenu()) {
+                    return true
+                }
             }
         }
         return super.onKeyDown(keyCode, event)
@@ -111,9 +116,8 @@ class MainActivity : AppCompatActivity() {
         providerFuture.addListener({
             try {
                 val cameraProvider = providerFuture.get()
-                val available = cameraProvider.availableCameraInfos
-                if (available.isEmpty()) {
-                    gameView.cameraNotice = "USB Kamera bulunamadi (Kumanda aktif)"
+                if (cameraProvider.availableCameraInfos.isEmpty()) {
+                    gameView.cameraNotice = "USB Kamera yok (Kumanda aktif)"
                     return@addListener
                 }
 
@@ -121,32 +125,24 @@ class MainActivity : AppCompatActivity() {
                     .setResolutionStrategy(
                         ResolutionStrategy(
                             Size(320, 240),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                         )
                     )
                     .build()
 
-                // Varsayilan YUV_420_888 formati Android TV USB kameralarinda en uyumlu formattir
                 val imageAnalysis = ImageAnalysis.Builder()
                     .setResolutionSelector(resolutionSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
 
                 imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
                     try {
-                        val rawBitmap = imageProxy.toBitmap()
-                        val rotation = imageProxy.imageInfo.rotationDegrees
-                        val bitmap = if (rotation != 0) {
-                            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                            Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
-                        } else {
-                            rawBitmap
+                        if (gameView.cameraResLabel.isEmpty()) {
+                            gameView.cameraResLabel = "(${imageProxy.width}x${imageProxy.height})"
                         }
+                        motionTracker.processImageProxy(imageProxy)
 
-                        // Sag ust kutuda canli kamera onizlemesi
-                        gameView.previewBitmap = bitmap
-
-                        // FPS hesapla
                         val now = SystemClock.uptimeMillis()
                         frameCounter++
                         if (fpsWindowStart == 0L) fpsWindowStart = now
@@ -155,13 +151,6 @@ class MainActivity : AppCompatActivity() {
                             frameCounter = 0
                             fpsWindowStart = now
                         }
-
-                        // Kesin artan zaman damgasi (MediaPipe donma onlemi)
-                        val ts = if (now <= lastTimestampMs) lastTimestampMs + 1L else now
-                        lastTimestampMs = ts
-
-                        val mpImage = BitmapImageBuilder(bitmap).build()
-                        motionDetector?.detectAsync(mpImage, ts)
                     } catch (e: Exception) {
                         gameView.cameraNotice = "Kare hatasi: ${e.javaClass.simpleName}"
                     } finally {
@@ -194,7 +183,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         cameraExecutor.shutdown()
-        motionDetector?.close()
         soundEngine.release()
     }
 }
