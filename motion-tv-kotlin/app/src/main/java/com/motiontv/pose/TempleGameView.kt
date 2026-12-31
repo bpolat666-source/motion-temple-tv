@@ -50,7 +50,8 @@ class TempleGameView(
     context: Context,
     private val sound: SoundEngine,
     initialProfile: MotionProfile,
-    private val onCalibrationModeChanged: (Boolean) -> Unit,
+    private val onCalibrationStateChanged: (calibrating: Boolean, samplingColor: Boolean) -> Unit,
+    private val onColorSampled: (y: Int, u: Int, v: Int, rgb: Int) -> Unit,
     private val onProfileSaved: (MotionProfile) -> Unit,
     private val onRequestQuickRecenter: () -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback, Runnable {
@@ -66,7 +67,7 @@ class TempleGameView(
     @Volatile
     private var currentProfile = initialProfile
     @Volatile
-    private var motionSnapshot = MotionSnapshot()
+    private var trackSnapshot = ColorTrackSnapshot()
     @Volatile
     var previewProvider: (() -> Bitmap?)? = null
     @Volatile
@@ -76,17 +77,24 @@ class TempleGameView(
     @Volatile
     var cameraResLabel: String = ""
 
-    // Menu secimi: 0 = Ust buton, 1 = Alt buton
-    private var menuSelectedIndex = if (initialProfile.calibrated) 0 else 1
+    // Ilk acilista renk kayitli degilse "KIYAFET RENGINI TANIT" secili gelir
+    private var menuSelectedIndex = if (initialProfile.hasColor) 0 else 1
 
-    private val calibrationWizard = CalibrationWizard(sound) { newProfile ->
-        currentProfile = newProfile
-        newProfile.saveTo(prefs)
-        onProfileSaved(newProfile)
-        onCalibrationModeChanged(false)
-        menuSelectedIndex = 0
-        startOrRestartGame()
-    }
+    private val calibrationWizard = CalibrationWizard(
+        sound = sound,
+        onColorLocked = { y, u, v, rgb ->
+            onColorSampled(y, u, v, rgb)
+            onCalibrationStateChanged(true, false)
+        },
+        onFinished = { newProfile ->
+            currentProfile = newProfile
+            newProfile.saveTo(prefs)
+            onProfileSaved(newProfile)
+            onCalibrationStateChanged(false, false)
+            menuSelectedIndex = 0
+            startOrRestartGame()
+        }
+    )
 
     // Oyuncu durumu
     private var targetLane = 1
@@ -129,7 +137,6 @@ class TempleGameView(
     private var lastH = 0
 
     init {
-        // 960x540 sabit GPU tamponu -> TV'de 0 CPU yukle 60 FPS
         holder.setFixedSize(960, 540)
         holder.addCallback(this)
         isFocusable = true
@@ -142,7 +149,7 @@ class TempleGameView(
             calibrationWizard.reset()
             gameState = GameState.CALIBRATING
             startProgress = 0f
-            onCalibrationModeChanged(true)
+            onCalibrationStateChanged(true, true)
         }
     }
 
@@ -150,7 +157,7 @@ class TempleGameView(
         synchronized(lock) {
             if (gameState == GameState.CALIBRATING) {
                 gameState = GameState.MENU
-                onCalibrationModeChanged(false)
+                onCalibrationStateChanged(false, false)
                 return true
             }
             return false
@@ -197,9 +204,9 @@ class TempleGameView(
         }
     }
 
-    fun updateMotion(snapshot: MotionSnapshot) {
-        motionSnapshot = snapshot
-        if (gameState == GameState.PLAYING && snapshot.active) {
+    fun updateTrack(snapshot: ColorTrackSnapshot) {
+        trackSnapshot = snapshot
+        if (gameState == GameState.PLAYING && snapshot.locked) {
             synchronized(lock) {
                 if (targetLane != snapshot.targetLane) {
                     targetLane = snapshot.targetLane
@@ -266,7 +273,7 @@ class TempleGameView(
     fun startOrRestartGame() {
         synchronized(lock) {
             gameState = GameState.PLAYING
-            onCalibrationModeChanged(false)
+            onCalibrationStateChanged(false, false)
             targetLane = 1
             visualLane = 1f
             jumpY = 0f
@@ -349,7 +356,7 @@ class TempleGameView(
 
     private fun update(dt: Float) {
         synchronized(lock) {
-            val snap = motionSnapshot
+            val snap = trackSnapshot
             if (stateLockTimer > 0f) stateLockTimer -= dt
             if (screenShake > 0f) screenShake = max(0f, screenShake - dt * 2.5f)
             if (toastTimer > 0f) toastTimer = max(0f, toastTimer - dt)
@@ -362,17 +369,14 @@ class TempleGameView(
 
             if (gameState == GameState.MENU || gameState == GameState.GAME_OVER) {
                 roadOffset = (roadOffset + dt * 0.28f) % 1f
-                if (stateLockTimer <= 0f && snap.topMotion) {
-                    startProgress += dt * 1.55f
+                // Renk kilitliyse ziplayarak (kumandasiz) secili butonu baslat
+                if (stateLockTimer <= 0f && snap.locked && snap.jumpGesture) {
+                    startProgress += dt * 2.8f
                     if (startProgress >= 1f) {
-                        if (menuSelectedIndex == 0) {
-                            startOrRestartGame()
-                        } else {
-                            startCalibrationWizard()
-                        }
+                        if (menuSelectedIndex == 0) startOrRestartGame() else startCalibrationWizard()
                     }
                 } else {
-                    startProgress = max(0f, startProgress - dt * 1.2f)
+                    startProgress = max(0f, startProgress - dt * 1.3f)
                 }
                 updateParticles(dt)
                 return
@@ -386,7 +390,7 @@ class TempleGameView(
             runAnimPhase += dt * (10f + speed * 8f)
 
             val laneDiff = targetLane - visualLane
-            visualLane += laneDiff * min(1f, dt * 24f)
+            visualLane += laneDiff * min(1f, dt * 26f)
 
             if (jumpY > 0f || jumpVelocity > 0f) {
                 jumpY += jumpVelocity * dt
@@ -631,19 +635,17 @@ class TempleGameView(
     }
 
     private fun drawCalibrationOverlay(canvas: Canvas, w: Float, h: Float) {
-        val snap = motionSnapshot
+        val snap = trackSnapshot
 
-        // Koyu yari saydam arka plan
-        paint.color = Color.argb(215, 10, 14, 26)
+        paint.color = Color.argb(220, 10, 14, 26)
         canvas.drawRect(0f, 0f, w, h, paint)
 
-        // Ust baslik
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = Color.rgb(255, 215, 65)
-        textPaint.textSize = h * 0.068f
-        canvas.drawText("HAREKETLERINI OGRET", w * 0.5f, h * 0.10f, textPaint)
+        textPaint.textSize = h * 0.066f
+        canvas.drawText("KIYAFET RENGI & HAREKET KALIBRASYONU", w * 0.5f, h * 0.10f, textPaint)
 
-        // Sol tarafta BUYUK canli kamera kutusu
+        // Sol: BUYUK canli kamera kutusu
         val camLeft = w * 0.04f
         val camTop = h * 0.16f
         val camW = w * 0.44f
@@ -659,77 +661,91 @@ class TempleGameView(
             canvas.drawBitmap(bmp, null, rectF, bitmapPaint)
         }
 
-        // Kalibrasyon rehber cizgileri (kamera icinde)
-        val refX = if (calibrationWizard.step == CalibrationStep.CENTER) 0.5f else calibrationWizard.calNeutralX
-        val refTopY = if (calibrationWizard.step == CalibrationStep.CENTER) snap.topY else calibrationWizard.calBaseTopY
+        if (calibrationWizard.isColorSamplingStep()) {
+            // Adim 1: Gogus ornekleme sari hedef kutusu
+            val bx1 = camLeft + TurboColorTracker.BOX_LEFT * camW
+            val bx2 = camLeft + TurboColorTracker.BOX_RIGHT * camW
+            val by1 = camTop + TurboColorTracker.BOX_TOP * camH
+            val by2 = camTop + TurboColorTracker.BOX_BOTTOM * camH
 
-        paint.strokeWidth = 2.5f
-        paint.color = Color.argb(170, 255, 255, 255)
-        val midX = camLeft + refX * camW
-        canvas.drawLine(midX, camTop + 6f, midX, camTop + camH - 6f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 5f
+            paint.color = Color.rgb(255, 230, 50)
+            rectF.set(bx1, by1, bx2, by2)
+            canvas.drawRoundRect(rectF, 10f, 10f, paint)
+            paint.style = Paint.Style.FILL
+        } else {
+            // Adim 2-5: Merkez cizgileri + kilitlenen kiyafet sari noktasi
+            paint.strokeWidth = 2.5f
+            paint.color = Color.argb(170, 255, 255, 255)
+            val midX = camLeft + calibrationWizard.calNeutralX * camW
+            canvas.drawLine(midX, camTop + 6f, midX, camTop + camH - 6f, paint)
 
-        // Bas/omuz referans cizgisi
-        paint.color = Color.argb(190, 80, 240, 255)
-        val topLineY = camTop + refTopY.coerceIn(0.08f, 0.90f) * camH
-        canvas.drawLine(camLeft + 6f, topLineY, camLeft + camW - 6f, topLineY, paint)
+            paint.color = Color.argb(180, 80, 240, 255)
+            val midY = camTop + calibrationWizard.calBaseY * camH
+            canvas.drawLine(camLeft + 6f, midY, camLeft + camW - 6f, midY, paint)
 
-        // Canli oyuncu sari noktasi
-        val dotX = camLeft + snap.playerX.coerceIn(0.04f, 0.96f) * camW
-        val dotY = camTop + snap.topY.coerceIn(0.04f, 0.96f) * camH
-        paint.color = Color.rgb(255, 235, 50)
-        canvas.drawCircle(dotX, dotY, 10f, paint)
+            if (snap.locked) {
+                val dotX = camLeft + snap.playerX.coerceIn(0.04f, 0.96f) * camW
+                val dotY = camTop + snap.playerY.coerceIn(0.04f, 0.96f) * camH
+                paint.color = Color.rgb(255, 235, 50)
+                canvas.drawCircle(dotX, dotY, 11f, paint)
+            }
+        }
 
         // Kamera cercevesi
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 4f
-        paint.color = if (snap.hasMotionNow) Color.rgb(65, 245, 150) else Color.rgb(255, 165, 55)
+        paint.color = if (calibrationWizard.isColorSamplingStep() || snap.locked) Color.rgb(65, 245, 150) else Color.rgb(255, 150, 50)
         rectF.set(camLeft, camTop, camLeft + camW, camTop + camH)
         canvas.drawRoundRect(rectF, 16f, 16f, paint)
         paint.style = Paint.Style.FILL
 
-        // Sag tarafta ADIM TALIMATI VE TEKRAR GOSTERGESI
+        // Sag: Talimat paneli
         val panelLeft = w * 0.52f
         val panelW = w * 0.44f
         val panelCx = panelLeft + panelW * 0.5f
 
-        paint.color = Color.argb(210, 20, 30, 48)
+        paint.color = Color.argb(215, 20, 30, 48)
         rectF.set(panelLeft, camTop, panelLeft + panelW, camTop + camH)
         canvas.drawRoundRect(rectF, 18f, 18f, paint)
 
-        // Adim basligi
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = Color.rgb(110, 235, 255)
-        textPaint.textSize = h * 0.048f
-        canvas.drawText(calibrationWizard.stepTitle(), panelCx, camTop + camH * 0.16f, textPaint)
+        textPaint.textSize = h * 0.045f
+        canvas.drawText(calibrationWizard.stepTitle(), panelCx, camTop + camH * 0.14f, textPaint)
 
-        // Buyuk hareket simgesi / yon oku
+        // Secilen / algilanan renk kutusu (swatch)
+        val swatchColor = if (calibrationWizard.isColorSamplingStep()) snap.sampleRgb else calibrationWizard.lockedRgb
+        paint.color = swatchColor
+        rectF.set(panelCx - 42f, camTop + camH * 0.20f, panelCx + 42f, camTop + camH * 0.34f)
+        canvas.drawRoundRect(rectF, 12f, 12f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 3f
+        paint.color = Color.WHITE
+        canvas.drawRoundRect(rectF, 12f, 12f, paint)
+        paint.style = Paint.Style.FILL
+
         val bigIcon = when (calibrationWizard.step) {
-            CalibrationStep.CENTER -> "● MERKEZ ●"
+            CalibrationStep.COLOR_AND_CENTER -> "RENK ORNEKLENIYOR"
             CalibrationStep.LEFT -> "◀◀ SOLA ADIM"
             CalibrationStep.RIGHT -> "SAGA ADIM ▶▶"
             CalibrationStep.JUMP -> "▲▲ ZIPLA ▲▲"
             CalibrationStep.DUCK -> "▼▼ EGIL ▼▼"
             CalibrationStep.COMPLETE -> "✓ HAZIR!"
         }
-        textPaint.color = when (calibrationWizard.step) {
-            CalibrationStep.COMPLETE -> Color.rgb(80, 255, 145)
-            CalibrationStep.JUMP -> Color.rgb(110, 255, 130)
-            CalibrationStep.DUCK -> Color.rgb(215, 130, 255)
-            else -> Color.rgb(255, 225, 70)
-        }
-        textPaint.textSize = h * 0.066f
-        canvas.drawText(bigIcon, panelCx, camTop + camH * 0.36f, textPaint)
+        textPaint.color = Color.rgb(255, 225, 70)
+        textPaint.textSize = h * 0.054f
+        canvas.drawText(bigIcon, panelCx, camTop + camH * 0.47f, textPaint)
 
-        // Canli yonlendirme metni
         textPaint.color = if (calibrationWizard.waitingForReturn) Color.rgb(255, 210, 90) else Color.WHITE
-        textPaint.textSize = h * 0.036f
-        canvas.drawText(calibrationWizard.liveHint, panelCx, camTop + camH * 0.50f, textPaint)
+        textPaint.textSize = h * 0.034f
+        canvas.drawText(calibrationWizard.liveHint, panelCx, camTop + camH * 0.58f, textPaint)
 
-        // 3 Tekrar daireleri (Adim 2-5) veya Ilerleme cubugu (Adim 1 / Complete)
-        if (calibrationWizard.step != CalibrationStep.CENTER && calibrationWizard.step != CalibrationStep.COMPLETE) {
-            val dotR = h * 0.040f
+        if (!calibrationWizard.isColorSamplingStep() && calibrationWizard.step != CalibrationStep.COMPLETE) {
+            val dotR = h * 0.038f
             val spacing = panelW * 0.22f
-            val cyDots = camTop + camH * 0.68f
+            val cyDots = camTop + camH * 0.76f
             for (i in 0 until CalibrationWizard.REQUIRED_REPS) {
                 val dx = panelCx + (i - 1) * spacing
                 val done = i < calibrationWizard.currentRep
@@ -743,14 +759,14 @@ class TempleGameView(
                 paint.style = Paint.Style.FILL
 
                 textPaint.color = Color.WHITE
-                textPaint.textSize = h * 0.038f
-                canvas.drawText(if (done) "✓" else "${i + 1}", dx, cyDots + h * 0.013f, textPaint)
+                textPaint.textSize = h * 0.036f
+                canvas.drawText(if (done) "✓" else "${i + 1}", dx, cyDots + h * 0.012f, textPaint)
             }
         } else {
             val barW = panelW * 0.80f
             val barH = h * 0.055f
             val barLeft = panelCx - barW * 0.5f
-            val barTop = camTop + camH * 0.65f
+            val barTop = camTop + camH * 0.72f
 
             paint.color = Color.rgb(42, 56, 80)
             rectF.set(barLeft, barTop, barLeft + barW, barTop + barH)
@@ -764,9 +780,8 @@ class TempleGameView(
             }
         }
 
-        // Alt bilgi satiri
         textPaint.color = Color.rgb(175, 195, 220)
-        textPaint.textSize = h * 0.027f
+        textPaint.textSize = h * 0.026f
         canvas.drawText("Kumanda OK: Adimi Gec   •   GERI: Menuye Don", w * 0.5f, h * 0.93f, textPaint)
     }
 
@@ -1010,7 +1025,7 @@ class TempleGameView(
         val pad = w * 0.02f
 
         paint.color = Color.argb(165, 12, 14, 24)
-        rectF.set(pad, pad, pad + w * 0.34f, pad + h * 0.19f)
+        rectF.set(pad, pad, pad + w * 0.36f, pad + h * 0.19f)
         canvas.drawRoundRect(rectF, 14f, 14f, paint)
 
         textPaint.textAlign = Paint.Align.LEFT
@@ -1022,20 +1037,25 @@ class TempleGameView(
         textPaint.textSize = h * 0.034f
         canvas.drawText("ALTIN: $coinsCollected   REKOR: $bestScore", pad + 14f, pad + h * 0.112f, textPaint)
 
+        // Secili renk noktacigi + hiz bilgisi
+        if (currentProfile.hasColor) {
+            paint.color = currentProfile.targetRgb
+            canvas.drawCircle(pad + 22f, pad + h * 0.150f, 8f, paint)
+        }
+
         textPaint.color = Color.rgb(110, 255, 190)
         textPaint.textSize = h * 0.023f
-        val snap = motionSnapshot
-        val profTag = if (currentProfile.calibrated) "OZEL PROFIL" else "VARSAYILAN"
+        val snap = trackSnapshot
         val info = if (cameraNotice.isNotEmpty()) {
-            "v5 • $cameraNotice"
+            "v6 RENK • $cameraNotice"
         } else {
-            "v5 • $profTag • ${snap.processMs}ms • ${cameraFps}fps $cameraResLabel"
+            "v6 RENK • ${snap.processMs}ms • ${cameraFps}fps $cameraResLabel"
         }
-        canvas.drawText(info, pad + 14f, pad + h * 0.158f, textPaint)
+        canvas.drawText(info, pad + (if (currentProfile.hasColor) 38f else 14f), pad + h * 0.158f, textPaint)
     }
 
     private fun drawCameraBox(canvas: Canvas, w: Float, h: Float) {
-        val snap = motionSnapshot
+        val snap = trackSnapshot
         val boxW = w * 0.22f
         val boxH = h * 0.30f
         val left = w - boxW - w * 0.02f
@@ -1052,7 +1072,7 @@ class TempleGameView(
             canvas.drawBitmap(bmp, null, rectF, bitmapPaint)
         }
 
-        // Kisisel kalibre edilmis Sol / Sag serit cizgileri
+        // Sol / Sag serit cizgileri
         paint.strokeWidth = 1.5f
         paint.color = Color.argb(130, 255, 255, 255)
         val leftDiv = left + (snap.neutralX - snap.leftEnterOffset).coerceIn(0.08f, 0.48f) * boxW
@@ -1060,31 +1080,33 @@ class TempleGameView(
         canvas.drawLine(leftDiv, top + 4f, leftDiv, top + videoH, paint)
         canvas.drawLine(rightDiv, top + 4f, rightDiv, top + videoH, paint)
 
-        // Kisisel kalibre edilmis Ziplama (ust yesil) ve Egilme (alt mor) cizgileri
+        // Ziplama (yesil) ve Egilme (mor) cizgileri
         paint.color = Color.argb(165, 80, 255, 140)
-        val jumpLineY = top + (snap.baseTopY - snap.jumpDeltaY).coerceIn(0.05f, 0.85f) * videoH
+        val jumpLineY = top + (snap.baseCenterY - snap.jumpDeltaY).coerceIn(0.05f, 0.85f) * videoH
         canvas.drawLine(left + 4f, jumpLineY, left + boxW - 4f, jumpLineY, paint)
 
         paint.color = Color.argb(165, 220, 110, 255)
-        val duckLineY = top + (snap.baseTopY + snap.duckDeltaY).coerceIn(0.15f, 0.95f) * videoH
+        val duckLineY = top + (snap.baseCenterY + snap.duckDeltaY).coerceIn(0.15f, 0.95f) * videoH
         canvas.drawLine(left + 4f, duckLineY, left + boxW - 4f, duckLineY, paint)
 
-        // Oyuncu sari takip noktasi
-        val dotX = left + snap.playerX.coerceIn(0.05f, 0.95f) * boxW
-        val dotY = top + snap.topY.coerceIn(0.05f, 0.95f) * videoH
-        paint.color = Color.rgb(255, 235, 50)
-        canvas.drawCircle(dotX, dotY, 6f, paint)
+        // Kilitli kiyafet merkezi (sari daire)
+        if (snap.locked) {
+            val dotX = left + snap.playerX.coerceIn(0.05f, 0.95f) * boxW
+            val dotY = top + snap.playerY.coerceIn(0.05f, 0.95f) * videoH
+            paint.color = Color.rgb(255, 235, 50)
+            canvas.drawCircle(dotX, dotY, 6f, paint)
+        }
 
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 3f
-        paint.color = if (snap.active) Color.rgb(65, 245, 150) else Color.rgb(255, 155, 55)
+        paint.color = if (snap.locked) Color.rgb(65, 245, 150) else Color.rgb(255, 155, 55)
         rectF.set(left, top, left + boxW, top + boxH)
         canvas.drawRoundRect(rectF, 14f, 14f, paint)
         paint.style = Paint.Style.FILL
 
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = h * 0.026f
-        textPaint.color = if (snap.active) Color.rgb(120, 255, 170) else Color.rgb(255, 190, 95)
+        textPaint.textSize = h * 0.025f
+        textPaint.color = if (snap.locked) Color.rgb(120, 255, 170) else Color.rgb(255, 190, 95)
         canvas.drawText(snap.statusLabel, left + boxW * 0.5f, top + boxH - 10f, textPaint)
     }
 
@@ -1094,27 +1116,27 @@ class TempleGameView(
 
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = Color.rgb(255, 215, 65)
-        textPaint.textSize = h * 0.092f
-        canvas.drawText("MOTION TEMPLE v5", w * 0.5f, h * 0.25f, textPaint)
+        textPaint.textSize = h * 0.090f
+        canvas.drawText("MOTION TEMPLE v6 RENK", w * 0.5f, h * 0.25f, textPaint)
 
         textPaint.color = Color.WHITE
         textPaint.textSize = h * 0.034f
-        val sub = if (currentProfile.calibrated) {
-            "Kisisel hareket profilin aktif! El salla veya OK tusuna bas"
+        val sub = if (currentProfile.hasColor) {
+            "Kiyafet rengin kayitli! Zipla veya OK tusuna bas"
         } else {
-            "Ilk kurulum: En iyi tepki icin once hareketlerini 3'er kez ogret"
+            "Parlak tek renk bir kiyafet giy ve once rengini tanit!"
         }
         canvas.drawText(sub, w * 0.5f, h * 0.34f, textPaint)
 
-        val playLabel = if (currentProfile.calibrated) "OYUNA BASLA (KAYITLI PROFIL)" else "DIREKT OYNA"
-        val calLabel = if (currentProfile.calibrated) "HAREKETLERI YENIDEN OGRET (5 ADIM)" else "HAREKETLERINI OGRET (ONERILEN)"
+        val playLabel = if (currentProfile.hasColor) "OYUNA BASLA (KAYITLI RENK)" else "DIREKT OYNA"
+        val calLabel = if (currentProfile.hasColor) "KIYAFET RENGI & HAREKETI YENIDEN TANIT" else "KIYAFET RENGINI TANIT (ONERILEN)"
 
         drawSelectableButton(canvas, w, h, h * 0.44f, playLabel, selected = (menuSelectedIndex == 0))
         drawSelectableButton(canvas, w, h, h * 0.62f, calLabel, selected = (menuSelectedIndex == 1))
 
         textPaint.color = Color.rgb(190, 215, 235)
         textPaint.textSize = h * 0.027f
-        canvas.drawText("Secili butonu acmak icin EL SALLA veya OK tusuna bas • YUKARI/ASAGI ile degistir", w * 0.5f, h * 0.84f, textPaint)
+        canvas.drawText("Kumanda YUKARI/ASAGI: Sec  •  OK (veya Zipla): Baslat", w * 0.5f, h * 0.84f, textPaint)
     }
 
     private fun drawGameOverOverlay(canvas: Canvas, w: Float, h: Float) {
@@ -1131,15 +1153,15 @@ class TempleGameView(
         canvas.drawText("SKOR: $score   •   ALTIN: $coinsCollected   •   REKOR: $bestScore", w * 0.5f, h * 0.32f, textPaint)
 
         drawSelectableButton(canvas, w, h, h * 0.44f, "TEKRAR OYNA", selected = (menuSelectedIndex == 0))
-        drawSelectableButton(canvas, w, h, h * 0.62f, "HAREKETLERI YENIDEN OGRET", selected = (menuSelectedIndex == 1))
+        drawSelectableButton(canvas, w, h, h * 0.62f, "KIYAFET RENGINI YENIDEN TANIT", selected = (menuSelectedIndex == 1))
 
         textPaint.color = Color.rgb(190, 215, 235)
         textPaint.textSize = h * 0.027f
-        canvas.drawText("Secili buton icin EL SALLA veya OK tusuna bas", w * 0.5f, h * 0.84f, textPaint)
+        canvas.drawText("Tekrar baslamak icin ZIPLA veya OK tusuna bas", w * 0.5f, h * 0.84f, textPaint)
     }
 
     private fun drawSelectableButton(canvas: Canvas, w: Float, h: Float, top: Float, label: String, selected: Boolean) {
-        val btnW = w * 0.58f
+        val btnW = w * 0.62f
         val btnH = h * 0.13f
         val left = (w - btnW) * 0.5f
 
@@ -1162,7 +1184,7 @@ class TempleGameView(
 
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = if (selected) Color.WHITE else Color.rgb(190, 205, 220)
-        textPaint.textSize = h * 0.036f
+        textPaint.textSize = h * 0.035f
         val prefix = if (selected) "▶ " else ""
         canvas.drawText("$prefix$label", w * 0.5f, top + btnH * 0.62f, textPaint)
     }

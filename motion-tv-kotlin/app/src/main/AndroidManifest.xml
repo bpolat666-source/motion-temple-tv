@@ -9,7 +9,7 @@
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"
-        android:label="Motion Temple v5"
+        android:label="Motion Temple v6 RENK"
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.NoActionBar">
 

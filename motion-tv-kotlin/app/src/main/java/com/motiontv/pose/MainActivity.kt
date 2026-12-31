@@ -22,7 +22,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var gameView: TempleGameView
     private lateinit var soundEngine: SoundEngine
-    private lateinit var motionTracker: TurboMotionTracker
+    private lateinit var colorTracker: TurboColorTracker
     private val cameraExecutor = Executors.newSingleThreadExecutor()
 
     private var frameCounter = 0
@@ -50,17 +50,27 @@ class MainActivity : AppCompatActivity() {
             context = this,
             sound = soundEngine,
             initialProfile = savedProfile,
-            onCalibrationModeChanged = { active -> motionTracker.calibrationMode = active },
-            onProfileSaved = { newProfile -> motionTracker.applyProfile(newProfile) },
-            onRequestQuickRecenter = { motionTracker.quickRecenter() }
+            onCalibrationStateChanged = { calibrating, samplingColor ->
+                colorTracker.calibrationMode = calibrating
+                colorTracker.colorSamplingStep = samplingColor
+            },
+            onColorSampled = { y, u, v, rgb ->
+                colorTracker.applySampledColor(y, u, v, rgb)
+            },
+            onProfileSaved = { newProfile ->
+                colorTracker.applyProfile(newProfile)
+            },
+            onRequestQuickRecenter = {
+                colorTracker.quickRecenter()
+            }
         )
 
-        motionTracker = TurboMotionTracker(
+        colorTracker = TurboColorTracker(
             initialProfile = savedProfile,
             onAction = { action -> gameView.handleMotionAction(action) },
-            onSnapshot = { snap -> gameView.updateMotion(snap) }
+            onSnapshot = { snap -> gameView.updateTrack(snap) }
         )
-        gameView.previewProvider = { motionTracker.latestPreview }
+        gameView.previewProvider = { colorTracker.latestPreview }
 
         gameView.setOnClickListener {
             gameView.onConfirmAction()
@@ -141,7 +151,7 @@ class MainActivity : AppCompatActivity() {
                         if (gameView.cameraResLabel.isEmpty()) {
                             gameView.cameraResLabel = "(${imageProxy.width}x${imageProxy.height})"
                         }
-                        motionTracker.processImageProxy(imageProxy)
+                        colorTracker.processImageProxy(imageProxy)
 
                         val now = SystemClock.uptimeMillis()
                         frameCounter++
