@@ -3,7 +3,7 @@ name: 1 - Zip'i Klasore Cikar
 on:
   push:
     paths:
-      - "motion-tv-kotlin.zip"
+      - "motion-tv-kotlin.zip (1)"
   workflow_dispatch:
 
 permissions:
