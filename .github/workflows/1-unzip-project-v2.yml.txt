@@ -1,0 +1,43 @@
+name: 1 - Zip'i Klasore Cikar
+
+on:
+  push:
+    paths:
+      - "*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Depoyu Indir
+        uses: actions/checkout@v4
+
+      - name: Zip Dosyasini Bul ve Temiz Sekilde Klasore Cikar
+        run: |
+          ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "HATA: Depo kok dizininde .zip dosyasi bulunamadi!"
+            exit 1
+          fi
+          echo "Acilan zip: $ZIP_FILE"
+          rm -rf motion-tv-kotlin
+          mkdir -p motion-tv-kotlin
+          unzip -o "$ZIP_FILE" -d motion-tv-kotlin
+          rm -f *.zip
+
+      - name: Klasoru Depoya Kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Degisiklik yok."
+          else
+            git commit -m "Yeni proje zip'ten motion-tv-kotlin klasorune cikarildi"
+            git push
+          fi
